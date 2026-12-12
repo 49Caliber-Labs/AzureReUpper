@@ -76,6 +76,15 @@ az deployment sub create `
 powershell -ExecutionPolicy Bypass -File ./infra/scripts/deploy-functions.ps1 -Prefix azurereupper
 ```
 
+### Zero-Install Option: Deploy Directly from Azure Cloud Shell (`https://shell.azure.com`)
+
+No local Azure CLI required—open **Azure Cloud Shell (Bash)** inside the Azure Portal and run:
+
+```bash
+git clone https://github.com/49Caliber-Labs/AzureReUpper.git && cd AzureReUpper
+bash ./infra/scripts/deploy-cloudshell.sh --email "jthreet@49caliber.com"
+```
+
 ---
 
 ## Multi-Channel Daily Reports (`23:50 UTC`)

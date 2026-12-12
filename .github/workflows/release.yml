@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to package and publish (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
 
 permissions:
   contents: write
@@ -11,9 +17,13 @@ permissions:
 jobs:
   publish-release:
     runs-on: ubuntu-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -29,22 +39,23 @@ jobs:
 
       - name: Package Azure Functions Multi-Role Bundle
         run: |
-          zip -r azurereupper-${GITHUB_REF_NAME}-functions-bundle.zip \
+          zip -r azurereupper-${TARGET_TAG}-functions-bundle.zip \
             host.json package.json package-lock.json LICENSE README.md dist node_modules infra
 
       - name: Create GitHub Open-Source Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TARGET_TAG }}
           generate_release_notes: true
           files: |
-            azurereupper-${GITHUB_REF_NAME}-functions-bundle.zip
+            azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip
             storefront/product.json
           body: |
-            ## AzureReUpper ${GITHUB_REF_NAME} — Open-Source Release (49Caliber Labs)
+            ## AzureReUpper ${{ env.TARGET_TAG }} — Open-Source Release (49Caliber Labs)
 
             Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with isolated per-workflow `$1.00/day` circuit breakers and `<$500` (`$450.00`) global campaign ceiling.
 
             ### Included Artifacts
-            - **`azurereupper-${GITHUB_REF_NAME}-functions-bundle.zip`**: Pre-built Node.js 20+ Azure Functions deployment archive for Control Plane (`func-*-ctrl`) and all 7 isolated Worker Function Apps (`func-*-wf01` .. `wf07`).
+            - **`azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip`**: Pre-built Node.js 20+ Azure Functions deployment archive for Control Plane (`func-*-ctrl`) and all 7 isolated Worker Function Apps (`func-*-wf01` .. `wf07`).
             - **`infra/main.bicep`**: Subscription-scoped Bicep Infrastructure-as-Code provisioning 8 isolated Resource Groups, Managed Identities, Azure AI Foundry (`gpt-4o-mini`), and least-privilege RBAC.
             - **`storefront/product.json`**: Official 49Caliber Storefront catalog manifest.
