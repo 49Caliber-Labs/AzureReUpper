@@ -390,10 +390,20 @@ for entry in "${TARGETS[@]}"; do
   RG="${entry%%:*}"
   APP="${entry##*:}"
   echo "==> Deploying ${APP} in ${RG} ..."
-  az functionapp deployment source config-zip \
-    --resource-group "${RG}" \
-    --name "${APP}" \
-    --src "${BUNDLE_ZIP}"
+  for attempt in 1 2 3; do
+    if az functionapp deployment source config-zip \
+      --resource-group "${RG}" \
+      --name "${APP}" \
+      --src "${BUNDLE_ZIP}"; then
+      break
+    fi
+    if [[ ${attempt} -eq 3 ]]; then
+      echo "ERROR: Failed to deploy ${APP} after 3 attempts." >&2
+      exit 1
+    fi
+    echo "    Transient Cloud Shell network blip on ${APP}; retrying in 6s (attempt $((attempt+1))/3)..."
+    sleep 6
+  done
 done
 
 echo ""
