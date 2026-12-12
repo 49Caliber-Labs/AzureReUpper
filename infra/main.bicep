@@ -1,0 +1,156 @@
+targetScope = 'subscription'
+
+@description('Short lowercase alphanumeric prefix for all AzureReUpper resources.')
+@minLength(3)
+@maxLength(14)
+param prefix string = 'azurereupper'
+
+@description('Primary Azure region for resource groups, Function Apps, Storage, and Azure AI Foundry.')
+param location string = 'eastus2'
+
+@description('Start date (YYYY-MM-DD UTC) of the 60-day autonomous run.')
+param campaignStartDate string = '2026-12-12'
+
+@description('Daily hard spend ceiling in USD per individual workflow.')
+param dailyHardLimitUsd string = '1.00'
+
+@description('Daily soft real-time meter cutoff in USD per workflow (absorbs Cost Management latency).')
+param dailySoftLimitUsd string = '0.85'
+
+@description('Global 60-day campaign hard cap in USD (< $500 tier qualification ceiling).')
+param globalCampaignCapUsd string = '450.00'
+
+@description('Optional webhook URL (Discord, Slack, Microsoft Teams, or JSON) for daily status reports.')
+param reportWebhookUrl string = ''
+
+@description('Optional comma-separated recipient email addresses for daily status reports.')
+param reportEmailTo string = ''
+
+var workflows = [
+  { shortCode: 'wf01', id: 'wf01-blob-tier-organizer' }
+  { shortCode: 'wf02', id: 'wf02-ai-document-tagger' }
+  { shortCode: 'wf03', id: 'wf03-content-dedup-auditor' }
+  { shortCode: 'wf04', id: 'wf04-orphan-resource-janitor' }
+  { shortCode: 'wf05', id: 'wf05-log-telemetry-archiver' }
+  { shortCode: 'wf06', id: 'wf06-ai-anomaly-advisor' }
+  { shortCode: 'wf07', id: 'wf07-security-posture-auditor' }
+]
+
+resource ctrlRg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
+  name: 'rg-${prefix}-ctrl'
+  location: location
+  tags: {
+    system: prefix
+    role: 'control-plane'
+    managedBy: 'AzureReUpper'
+  }
+}
+
+resource workerRgs 'Microsoft.Resources/resourceGroups@2023-07-01' = [for wf in workflows: {
+  name: 'rg-${prefix}-${wf.shortCode}'
+  location: location
+  tags: {
+    system: prefix
+    role: 'worker'
+    workflowId: wf.id
+    dailyCapUsd: dailyHardLimitUsd
+    managedBy: 'AzureReUpper'
+  }
+}]
+
+module controlPlane './modules/control-plane.bicep' = {
+  name: 'deploy-${prefix}-ctrl'
+  scope: ctrlRg
+  params: {
+    prefix: prefix
+    location: location
+    subscriptionId: subscription().subscriptionId
+    tenantId: subscription().tenantId
+    campaignStartDate: campaignStartDate
+    dailyHardLimitUsd: dailyHardLimitUsd
+    dailySoftLimitUsd: dailySoftLimitUsd
+    globalCampaignCapUsd: globalCampaignCapUsd
+    reportWebhookUrl: reportWebhookUrl
+    reportEmailTo: reportEmailTo
+  }
+}
+
+module workerApps './modules/worker-app.bicep' = [for (wf, idx) in workflows: {
+  name: 'deploy-${prefix}-${wf.shortCode}'
+  scope: workerRgs[idx]
+  params: {
+    prefix: prefix
+    location: location
+    shortCode: wf.shortCode
+    workflowId: wf.id
+    subscriptionId: subscription().subscriptionId
+    tenantId: subscription().tenantId
+    sharedStorageAccountName: controlPlane.outputs.sharedStorageAccountName
+    openAiEndpoint: controlPlane.outputs.openAiEndpoint
+    campaignStartDate: campaignStartDate
+    dailyHardLimitUsd: dailyHardLimitUsd
+    dailySoftLimitUsd: dailySoftLimitUsd
+    globalCampaignCapUsd: globalCampaignCapUsd
+  }
+}]
+
+// Subscription-level RBAC for Control Plane Managed Identity (stop/start workers + Cost Management Reader)
+var costManagementReaderRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '72fafb9e-0641-4937-9268-a91bfd8191a3')
+var websiteContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'de139f84-1756-47ae-9be6-808fbbe84772')
+
+resource ctrlCostReaderBinding 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(subscription().id, prefix, 'ctrl-cost-reader')
+  properties: {
+    roleDefinitionId: costManagementReaderRoleId
+    principalId: controlPlane.outputs.controllerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource ctrlWebContributorBinding 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(subscription().id, prefix, 'ctrl-web-contributor')
+  properties: {
+    roleDefinitionId: websiteContributorRoleId
+    principalId: controlPlane.outputs.controllerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Subscription-level Reader + Tag Contributor for Audit/Hygiene Workers (WF04, WF06, WF07)
+var readerRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'acdd72a7-3385-48ef-bd42-f606fba81ae7')
+var tagContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4a9ae827-6dc8-4573-8ac7-8239d42aa03f')
+
+resource workerReaderBindings 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (wf, idx) in workflows: {
+  name: guid(subscription().id, prefix, wf.shortCode, 'sub-reader')
+  properties: {
+    roleDefinitionId: readerRoleId
+    principalId: workerApps[idx].outputs.workerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}]
+
+resource workerTagBindings 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (wf, idx) in workflows: {
+  name: guid(subscription().id, prefix, wf.shortCode, 'sub-tag-contributor')
+  properties: {
+    roleDefinitionId: tagContributorRoleId
+    principalId: workerApps[idx].outputs.workerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}]
+
+// Grant all 7 workers access to shared state tables, workspace blobs, and Azure AI Foundry inside ctrlRg
+module workerSharedAccess './modules/shared-access-rbac.bicep' = [for (wf, idx) in workflows: {
+  name: 'rbac-shared-${prefix}-${wf.shortCode}'
+  scope: ctrlRg
+  params: {
+    sharedStorageAccountName: controlPlane.outputs.sharedStorageAccountName
+    openAiAccountName: controlPlane.outputs.openAiAccountName
+    workerPrincipalId: workerApps[idx].outputs.workerPrincipalId
+    shortCode: wf.shortCode
+  }
+}]
+
+output controlPlaneFunctionApp string = controlPlane.outputs.controllerFunctionAppName
+output sharedStorageAccount string = controlPlane.outputs.sharedStorageAccountName
+output openAiEndpoint string = controlPlane.outputs.openAiEndpoint
+output workerResourceGroups array = [for wf in workflows: 'rg-${prefix}-${wf.shortCode}']

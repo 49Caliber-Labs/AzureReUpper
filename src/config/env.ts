@@ -1,0 +1,218 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import type { WorkflowId, WorkflowShortCode } from '../types/domain.js';
+import { WORKFLOW_REGISTRY } from '../types/domain.js';
+
+export class ConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigurationError';
+  }
+}
+
+function loadDotEnvIfPresent(envPath = path.resolve(process.cwd(), '.env')): void {
+  if (!fs.existsSync(envPath)) {
+    return;
+  }
+  const raw = fs.readFileSync(envPath, 'utf8');
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = trimmed.slice(0, eqIndex).trim();
+    let val = trimmed.slice(eqIndex + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+const EnvSchema = z.object({
+  AZURE_SUBSCRIPTION_ID: z.string().default(''),
+  AZURE_TENANT_ID: z.string().default(''),
+  AZURE_LOCATION: z.string().default('eastus2'),
+  AZUREREUPPER_RESOURCE_PREFIX: z
+    .string()
+    .regex(/^[a-z0-9-]{3,20}$/)
+    .default('azurereupper'),
+
+  AZUREREUPPER_STORAGE_CONNECTION_STRING: z.string().default(''),
+  AZUREREUPPER_STORAGE_ACCOUNT_NAME: z.string().default(''),
+  AZUREREUPPER_TARGET_CONTAINERS: z
+    .string()
+    .default('incoming,documents,exports,logs-staging'),
+
+  AZURE_OPENAI_ENDPOINT: z.string().default(''),
+  AZURE_OPENAI_DEPLOYMENT: z.string().default('gpt-4o-mini'),
+  AZURE_OPENAI_API_VERSION: z.string().default('2024-10-21'),
+  AZURE_OPENAI_API_KEY: z.string().default(''),
+
+  AZUREREUPPER_CAMPAIGN_DAYS: z.coerce.number().int().min(1).max(365).default(60),
+  AZUREREUPPER_CAMPAIGN_START_DATE: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .default(() => new Date().toISOString().slice(0, 10)),
+  AZUREREUPPER_DAILY_HARD_LIMIT_USD: z.coerce.number().positive().max(10).default(1.0),
+  AZUREREUPPER_DAILY_SOFT_LIMIT_USD: z.coerce.number().positive().max(10).default(0.85),
+  AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD: z.coerce.number().positive().max(499.99).default(450.0),
+  AZUREREUPPER_DRY_RUN: z
+    .string()
+    .default('false')
+    .transform((v) => v.toLowerCase() === 'true' || v === '1'),
+
+  AZUREREUPPER_REPORT_WEBHOOK_URL: z.string().default(''),
+  AZUREREUPPER_REPORT_WEBHOOK_FORMAT: z
+    .enum(['auto', 'discord', 'slack', 'teams', 'json'])
+    .default('auto'),
+
+  AZUREREUPPER_SMTP_HOST: z.string().default(''),
+  AZUREREUPPER_SMTP_PORT: z.coerce.number().int().positive().default(587),
+  AZUREREUPPER_SMTP_USER: z.string().default(''),
+  AZUREREUPPER_SMTP_PASS: z.string().default(''),
+  AZUREREUPPER_EMAIL_FROM: z.string().default('azurereupper@49caliber.com'),
+  AZUREREUPPER_EMAIL_TO: z.string().default(''),
+
+  AZUREREUPPER_ACS_ENDPOINT: z.string().default(''),
+  AZUREREUPPER_ACS_SENDER_ADDRESS: z.string().default(''),
+
+  AZUREREUPPER_DASHBOARD_PORT: z.coerce.number().int().min(1).max(65535).default(4960),
+  AZUREREUPPER_DASHBOARD_TOKEN: z.string().default(''),
+  AZUREREUPPER_LOCAL_STATE_DIR: z.string().default(''),
+});
+
+export interface UnitPricingTable {
+  /** USD per 1,000 prompt tokens (safety-buffered retail rate for AI Foundry / OpenAI) */
+  readonly aiPromptPer1kTokensUsd: number;
+  /** USD per 1,000 completion tokens */
+  readonly aiCompletionPer1kTokensUsd: number;
+  /** USD per 10,000 Blob/Table write operations */
+  readonly storageWritePer10kOpsUsd: number;
+  /** USD per 10,000 Blob/Table read/list operations */
+  readonly storageReadPer10kOpsUsd: number;
+  /** USD per Function execution + memory safety floor */
+  readonly functionExecFlatUsd: number;
+  /** USD per GB processed */
+  readonly bandwidthOrArchivePerGbUsd: number;
+}
+
+export const DEFAULT_UNIT_PRICING: UnitPricingTable = {
+  // Intentionally conservative 1.25x retail buffer so internal meter trips BEFORE billing overshoots $1.00
+  aiPromptPer1kTokensUsd: 0.0003,
+  aiCompletionPer1kTokensUsd: 0.0012,
+  storageWritePer10kOpsUsd: 0.065,
+  storageReadPer10kOpsUsd: 0.0055,
+  functionExecFlatUsd: 0.00025,
+  bandwidthOrArchivePerGbUsd: 0.02,
+};
+
+export interface AppConfig {
+  readonly subscriptionId: string;
+  readonly tenantId: string;
+  readonly location: string;
+  readonly resourcePrefix: string;
+  readonly controlPlaneResourceGroup: string;
+  readonly storageConnectionString: string;
+  readonly storageAccountName: string;
+  readonly targetContainers: string[];
+  readonly openAiEndpoint: string;
+  readonly openAiDeployment: string;
+  readonly openAiApiVersion: string;
+  readonly openAiApiKey: string;
+  readonly campaignDays: number;
+  readonly campaignStartDateUtc: string;
+  readonly dailyHardLimitUsd: number;
+  readonly dailySoftLimitUsd: number;
+  readonly globalCampaignCapUsd: number;
+  readonly dryRun: boolean;
+  readonly reportWebhookUrl: string;
+  readonly reportWebhookFormat: 'auto' | 'discord' | 'slack' | 'teams' | 'json';
+  readonly smtpHost: string;
+  readonly smtpPort: number;
+  readonly smtpUser: string;
+  readonly smtpPass: string;
+  readonly emailFrom: string;
+  readonly emailTo: string[];
+  readonly acsEndpoint: string;
+  readonly acsSenderAddress: string;
+  readonly dashboardPort: number;
+  readonly dashboardToken: string;
+  readonly localStateDir: string;
+  readonly pricing: UnitPricingTable;
+  workerResourceGroup(workflowId: WorkflowId | WorkflowShortCode): string;
+  workerFunctionAppName(workflowId: WorkflowId | WorkflowShortCode): string;
+}
+
+export function loadConfig(overrides: Partial<Record<string, string>> = {}): AppConfig {
+  loadDotEnvIfPresent();
+  const merged = { ...process.env, ...overrides };
+  const parsed = EnvSchema.parse(merged);
+
+  if (parsed.AZUREREUPPER_DAILY_SOFT_LIMIT_USD > parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD) {
+    throw new ConfigurationError(
+      `AZUREREUPPER_DAILY_SOFT_LIMIT_USD (${parsed.AZUREREUPPER_DAILY_SOFT_LIMIT_USD}) cannot exceed AZUREREUPPER_DAILY_HARD_LIMIT_USD (${parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD}).`,
+    );
+  }
+
+  const resolveShortCode = (wf: WorkflowId | WorkflowShortCode): WorkflowShortCode => {
+    const found = WORKFLOW_REGISTRY.find((d) => d.id === wf || d.shortCode === wf);
+    if (!found) {
+      throw new ConfigurationError(`Unknown workflow identifier: ${wf}`);
+    }
+    return found.shortCode;
+  };
+
+  const prefix = parsed.AZUREREUPPER_RESOURCE_PREFIX;
+
+  return {
+    subscriptionId: parsed.AZURE_SUBSCRIPTION_ID,
+    tenantId: parsed.AZURE_TENANT_ID,
+    location: parsed.AZURE_LOCATION,
+    resourcePrefix: prefix,
+    controlPlaneResourceGroup: `rg-${prefix}-ctrl`,
+    storageConnectionString: parsed.AZUREREUPPER_STORAGE_CONNECTION_STRING,
+    storageAccountName: parsed.AZUREREUPPER_STORAGE_ACCOUNT_NAME,
+    targetContainers: parsed.AZUREREUPPER_TARGET_CONTAINERS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    openAiEndpoint: parsed.AZURE_OPENAI_ENDPOINT.replace(/\/+$/, ''),
+    openAiDeployment: parsed.AZURE_OPENAI_DEPLOYMENT,
+    openAiApiVersion: parsed.AZURE_OPENAI_API_VERSION,
+    openAiApiKey: parsed.AZURE_OPENAI_API_KEY,
+    campaignDays: parsed.AZUREREUPPER_CAMPAIGN_DAYS,
+    campaignStartDateUtc: parsed.AZUREREUPPER_CAMPAIGN_START_DATE,
+    dailyHardLimitUsd: parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD,
+    dailySoftLimitUsd: parsed.AZUREREUPPER_DAILY_SOFT_LIMIT_USD,
+    globalCampaignCapUsd: parsed.AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD,
+    dryRun: parsed.AZUREREUPPER_DRY_RUN,
+    reportWebhookUrl: parsed.AZUREREUPPER_REPORT_WEBHOOK_URL,
+    reportWebhookFormat: parsed.AZUREREUPPER_REPORT_WEBHOOK_FORMAT,
+    smtpHost: parsed.AZUREREUPPER_SMTP_HOST,
+    smtpPort: parsed.AZUREREUPPER_SMTP_PORT,
+    smtpUser: parsed.AZUREREUPPER_SMTP_USER,
+    smtpPass: parsed.AZUREREUPPER_SMTP_PASS,
+    emailFrom: parsed.AZUREREUPPER_EMAIL_FROM,
+    emailTo: parsed.AZUREREUPPER_EMAIL_TO.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    acsEndpoint: parsed.AZUREREUPPER_ACS_ENDPOINT.replace(/\/+$/, ''),
+    acsSenderAddress: parsed.AZUREREUPPER_ACS_SENDER_ADDRESS,
+    dashboardPort: parsed.AZUREREUPPER_DASHBOARD_PORT,
+    dashboardToken: parsed.AZUREREUPPER_DASHBOARD_TOKEN,
+    localStateDir: parsed.AZUREREUPPER_LOCAL_STATE_DIR,
+    pricing: DEFAULT_UNIT_PRICING,
+    workerResourceGroup(wf) {
+      return `rg-${prefix}-${resolveShortCode(wf)}`;
+    },
+    workerFunctionAppName(wf) {
+      return `func-${prefix}-${resolveShortCode(wf)}`;
+    },
+  };
+}

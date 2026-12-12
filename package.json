@@ -1,0 +1,65 @@
+{
+  "name": "azurereupper",
+  "version": "1.0.0",
+  "description": "Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with per-workflow $1/day circuit breakers, dual-gate cost enforcement, and multi-channel daily telemetry reporting.",
+  "license": "MIT",
+  "author": "49Caliber Labs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/49caliber-labs/azurereupper.git"
+  },
+  "homepage": "https://github.com/49caliber-labs/azurereupper#readme",
+  "bugs": {
+    "url": "https://github.com/49caliber-labs/azurereupper/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "azurereupper": "./dist/cli/azurereupper.js"
+  },
+  "files": [
+    "dist",
+    "infra",
+    "storefront",
+    "host.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/tests/*.test.js",
+    "verify": "npm run build && npm test",
+    "start": "node dist/cli/azurereupper.js dashboard",
+    "enforce": "node dist/cli/azurereupper.js enforce",
+    "report": "node dist/cli/azurereupper.js report",
+    "run:all": "node dist/cli/azurereupper.js run --workflow all"
+  },
+  "dependencies": {
+    "@azure/data-tables": "^13.3.1",
+    "@azure/functions": "^4.6.0",
+    "@azure/identity": "^4.5.0",
+    "@azure/storage-blob": "^12.26.0",
+    "nodemailer": "^10.6.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "keywords": [
+    "azure",
+    "azure-ai",
+    "cost-management",
+    "finops",
+    "autonomous-agent",
+    "azure-functions",
+    "bicep",
+    "resource-hygiene",
+    "49caliber-labs"
+  ]
+}
