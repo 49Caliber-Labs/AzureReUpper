@@ -8,6 +8,16 @@ param prefix string = 'azurereupper'
 @description('Primary Azure region for resource groups, Function Apps, Storage, and Azure AI Foundry.')
 param location string = 'eastus2'
 
+@description('Azure Functions serverless compute SKU: FC1 (Flex Consumption) or Y1 (Classic Consumption).')
+@allowed([
+  'FC1'
+  'Y1'
+])
+param computePlanSku string = 'FC1'
+
+@description('Node.js major runtime version for Azure Functions.')
+param nodeRuntimeVersion string = '22'
+
 @description('Start date (YYYY-MM-DD UTC) of the 60-day autonomous run.')
 param campaignStartDate string = '2026-12-12'
 
@@ -76,6 +86,8 @@ module controlPlane './modules/control-plane.bicep' = {
   params: {
     prefix: prefix
     location: location
+    computePlanSku: computePlanSku
+    nodeRuntimeVersion: nodeRuntimeVersion
     subscriptionId: subscription().subscriptionId
     tenantId: subscription().tenantId
     campaignStartDate: campaignStartDate
@@ -97,6 +109,8 @@ module workerApps './modules/worker-app.bicep' = [for (wf, idx) in workflows: {
   params: {
     prefix: prefix
     location: location
+    computePlanSku: computePlanSku
+    nodeRuntimeVersion: nodeRuntimeVersion
     shortCode: wf.shortCode
     workflowId: wf.id
     subscriptionId: subscription().subscriptionId
@@ -167,6 +181,8 @@ module workerSharedAccess './modules/shared-access-rbac.bicep' = [for (wf, idx) 
   }
 }]
 
+output deployedLocation string = location
+output deployedComputePlanSku string = computePlanSku
 output controlPlaneFunctionApp string = controlPlane.outputs.controllerFunctionAppName
 output sharedStorageAccount string = controlPlane.outputs.sharedStorageAccountName
 output openAiEndpoint string = controlPlane.outputs.openAiEndpoint

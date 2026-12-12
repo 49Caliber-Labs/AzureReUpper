@@ -16,6 +16,7 @@ export * from './dashboard/server.js';
 export * from './functions/azureFunctionsApp.js';
 
 // Auto-register triggers when loaded inside the Azure Functions Node worker runtime
-if (process.env['FUNCTIONS_WORKER_RUNTIME']) {
+// (Y1 sets FUNCTIONS_WORKER_RUNTIME; FC1 Flex Consumption sets AZUREREUPPER_ROLE in appSettings)
+if (process.env['FUNCTIONS_WORKER_RUNTIME'] || process.env['AZUREREUPPER_ROLE']) {
   registerAzureFunctionsHost();
 }

@@ -1,5 +1,11 @@
 param prefix string
 param location string
+@allowed([
+  'FC1'
+  'Y1'
+])
+param computePlanSku string = 'FC1'
+param nodeRuntimeVersion string = '22'
 param subscriptionId string
 param tenantId string
 param campaignStartDate string
@@ -21,6 +27,7 @@ var logWorkspaceName = 'log-${prefix}-${uniqueSuffix}'
 var appInsightsName = 'appi-${prefix}-${uniqueSuffix}'
 var planName = 'plan-${prefix}-ctrl'
 var funcName = 'func-${prefix}-ctrl'
+var isFlex = computePlanSku == 'FC1'
 
 resource sharedStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageName
@@ -48,6 +55,7 @@ var defaultContainers = [
   'exports'
   'logs-staging'
   'azurereupper-reports'
+  'deployment-package'
 ]
 
 resource containers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for c in defaultContainers: {
@@ -112,10 +120,13 @@ resource aiModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@202
   }
 }
 
-resource ctrlPlan 'Microsoft.Web/serverfarms@2023-12-01' = {
+resource ctrlPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
   name: planName
   location: location
-  sku: {
+  sku: isFlex ? {
+    name: 'FC1'
+    tier: 'FlexConsumption'
+  } : {
     name: 'Y1'
     tier: 'Dynamic'
   }
@@ -127,41 +138,73 @@ resource ctrlPlan 'Microsoft.Web/serverfarms@2023-12-01' = {
 
 var storageConnString = 'DefaultEndpointsProtocol=https;AccountName=${sharedStorage.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${sharedStorage.listKeys().keys[0].value}'
 
-resource ctrlFunc 'Microsoft.Web/sites@2023-12-01' = {
+var baseAppSettings = [
+  { name: 'AzureWebJobsStorage', value: storageConnString }
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+  { name: 'AZUREREUPPER_ROLE', value: 'controller' }
+  { name: 'AZUREREUPPER_RESOURCE_PREFIX', value: prefix }
+  { name: 'AZURE_SUBSCRIPTION_ID', value: subscriptionId }
+  { name: 'AZURE_TENANT_ID', value: tenantId }
+  { name: 'AZURE_LOCATION', value: location }
+  { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorage.name }
+  { name: 'AZURE_OPENAI_ENDPOINT', value: openAiAccount.properties.endpoint }
+  { name: 'AZURE_OPENAI_DEPLOYMENT', value: aiModelDeployment.name }
+  { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
+  { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
+  { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
+  { name: 'AZUREREUPPER_DAILY_SOFT_LIMIT_USD', value: dailySoftLimitUsd }
+  { name: 'AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD', value: globalCampaignCapUsd }
+  { name: 'AZUREREUPPER_REPORT_WEBHOOK_URL', value: reportWebhookUrl }
+  { name: 'AZUREREUPPER_EMAIL_TO', value: reportEmailTo }
+]
+
+var modeAppSettings = isFlex ? [
+  { name: 'DEPLOYMENT_STORAGE_CONNECTION_STRING', value: storageConnString }
+] : [
+  { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
+  { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'node' }
+]
+
+resource ctrlFunc 'Microsoft.Web/sites@2024-04-01' = {
   name: funcName
   location: location
   kind: 'functionapp,linux'
+  dependsOn: [
+    containers
+  ]
   identity: {
     type: 'SystemAssigned'
   }
   properties: {
     serverFarmId: ctrlPlan.id
     httpsOnly: true
-    siteConfig: {
-      linuxFxVersion: 'NODE|20'
+    functionAppConfig: isFlex ? {
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${sharedStorage.properties.primaryEndpoints.blob}deployment-package'
+          authentication: {
+            type: 'StorageAccountConnectionString'
+            storageAccountConnectionStringName: 'DEPLOYMENT_STORAGE_CONNECTION_STRING'
+          }
+        }
+      }
+      scaleAndConcurrency: {
+        maximumInstanceCount: 40
+        instanceMemoryMB: 512
+      }
+      runtime: {
+        name: 'node'
+        version: nodeRuntimeVersion
+      }
+    } : null
+    siteConfig: isFlex ? {
+      appSettings: concat(baseAppSettings, modeAppSettings)
+    } : {
+      linuxFxVersion: 'NODE|${nodeRuntimeVersion}'
       ftpsState: 'Disabled'
       minTlsVersion: '1.2'
-      appSettings: [
-        { name: 'AzureWebJobsStorage', value: storageConnString }
-        { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
-        { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'node' }
-        { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
-        { name: 'AZUREREUPPER_ROLE', value: 'controller' }
-        { name: 'AZUREREUPPER_RESOURCE_PREFIX', value: prefix }
-        { name: 'AZURE_SUBSCRIPTION_ID', value: subscriptionId }
-        { name: 'AZURE_TENANT_ID', value: tenantId }
-        { name: 'AZURE_LOCATION', value: location }
-        { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorage.name }
-        { name: 'AZURE_OPENAI_ENDPOINT', value: openAiAccount.properties.endpoint }
-        { name: 'AZURE_OPENAI_DEPLOYMENT', value: aiModelDeployment.name }
-        { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
-        { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
-        { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
-        { name: 'AZUREREUPPER_DAILY_SOFT_LIMIT_USD', value: dailySoftLimitUsd }
-        { name: 'AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD', value: globalCampaignCapUsd }
-        { name: 'AZUREREUPPER_REPORT_WEBHOOK_URL', value: reportWebhookUrl }
-        { name: 'AZUREREUPPER_EMAIL_TO', value: reportEmailTo }
-      ]
+      appSettings: concat(baseAppSettings, modeAppSettings)
     }
   }
 }
