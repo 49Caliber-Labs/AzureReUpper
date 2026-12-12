@@ -1,8 +1,8 @@
 {
   "slug": "azurereupper",
   "name": "AzureReUpper",
-  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with per-workflow $1/day circuit breakers.",
-  "version": "1.0.0",
+  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with per-workflow $1.03-$1.10/day pacing & circuit breakers.",
+  "version": "1.1.1",
   "category": "Cloud FinOps & Autonomous Infrastructure",
   "license": "MIT",
   "pricingTier": "Open Source (Free)",
@@ -11,16 +11,16 @@
     "mainWebsiteLanding": false,
     "googlePlay": false
   },
-  "repositoryUrl": "https://github.com/49caliber-labs/azurereupper",
-  "releaseUrl": "https://github.com/49caliber-labs/azurereupper/releases/tag/v1.0.0",
+  "repositoryUrl": "https://github.com/49Caliber-Labs/AzureReUpper",
+  "releaseUrl": "https://github.com/49Caliber-Labs/AzureReUpper/releases/latest",
   "highlights": [
-    "7 isolated Azure Resource Groups & Function Apps lighting up Storage, AI Foundry, Resource Graph, Monitor, Advisor, and Security meters",
-    "Dual-gate $1.00/day per-workflow circuit breaker (real-time token/op metering + 15-minute Azure Cost Management reconciliation)",
-    "Automatic 00:05 UTC daily re-arming across 60 continuous days with a hard <$500 ($450) global campaign ceiling",
-    "Multi-channel daily telemetry reports via Discord/Slack/Teams webhooks, SMTP, Azure Communication Services, and live FinOps dashboard"
+    "7 isolated Azure Resource Groups, Flex Consumption (FC1) Function Apps, and dedicated per-RG Azure AI Foundry meters",
+    "Active [$1.03 floor, $1.10 hard cap] daily FinOps pacer with exact Azure Retail token rates and 15-minute Cost Management reconciliation",
+    "Automatic 00:05 UTC daily re-arming across 60 continuous days with a hard <$500 ($480) global campaign ceiling",
+    "Zero-password Azure Communication Services daily HTML email reports, Discord/Slack/Teams webhooks, and ops.sh Cloud Shell console"
   ],
   "systemRequirements": [
     "Node.js >= 20.0.0",
-    "Azure Subscription (Bicep subscription-scoped deployment included)"
+    "Azure Subscription (Zero-install Cloud Shell & Bicep deployment included)"
   ]
 }
