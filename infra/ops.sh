@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ============================================================================
-# AzureReUpper v1.1.0 — Operator Console (Cloud Shell / Bash)
+# AzureReUpper v1.1.1 — Operator Console (Cloud Shell / Bash)
 # Usage:
 #   bash infra/ops.sh status      # Live state of all 8 Function Apps + 60-day spend ledger
 #   bash infra/ops.sh off         # Pause all 7 worker apps (add --all to stop controller too)
@@ -19,10 +19,32 @@ CTRL_RG="rg-${PREFIX}-ctrl"
 CTRL_APP="func-${PREFIX}-ctrl"
 WORKERS=("wf01" "wf02" "wf03" "wf04" "wf05" "wf06" "wf07")
 
+get_site_prop() {
+  local rg="$1"
+  local app="$2"
+  local prop="$3"
+  az resource show \
+    -g "${rg}" \
+    -n "${app}" \
+    --resource-type "Microsoft.Web/sites" \
+    --query "properties.${prop}" \
+    -o tsv 2>/dev/null || true
+}
+
+get_app_master_key() {
+  local rg="$1"
+  local app="$2"
+  az functionapp keys list \
+    -g "${rg}" \
+    -n "${app}" \
+    --query "masterKey || functionKeys.default" \
+    -o tsv 2>/dev/null
+}
+
 get_ctrl_endpoint() {
   local host key
-  host="$(az functionapp show -g "${CTRL_RG}" -n "${CTRL_APP}" --query defaultHostName -o tsv)"
-  key="$(az functionapp keys list -g "${CTRL_RG}" -n "${CTRL_APP}" --query masterKey -o tsv)"
+  host="$(get_site_prop "${CTRL_RG}" "${CTRL_APP}" "defaultHostName")"
+  key="$(get_app_master_key "${CTRL_RG}" "${CTRL_APP}")"
   echo "https://${host}|${key}"
 }
 
@@ -30,25 +52,29 @@ case "${CMD}" in
   status)
     echo "==> Azure Compute Host States:"
     for s in ctrl "${WORKERS[@]}"; do
-      STATE="$(az functionapp show -g "rg-${PREFIX}-${s}" -n "func-${PREFIX}-${s}" --query state -o tsv 2>/dev/null || echo "NotFound")"
-      printf "    %-26s : %s\n" "func-${PREFIX}-${s}" "${STATE}"
+      STATE="$(get_site_prop "rg-${PREFIX}-${s}" "func-${PREFIX}-${s}" "state")"
+      HOST="$(get_site_prop "rg-${PREFIX}-${s}" "func-${PREFIX}-${s}" "defaultHostName")"
+      printf "    %-26s : %-10s (%s)\n" "func-${PREFIX}-${s}" "${STATE:-Unknown}" "${HOST:-no-host}"
     done
     echo ""
     echo "==> Live 60-Day Campaign & 7-Workflow Spend Ledger:"
     IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
-    RAW_JSON="$(curl -fsSL "${BASE_URL}/api/control/status?code=${KEY}" 2>/dev/null || echo "{}")"
+    HTTP_TMP="$(mktemp)"
+    HTTP_CODE="$(curl -sSL -o "${HTTP_TMP}" -w "%{http_code}" "${BASE_URL}/api/control/status?code=${KEY}" || echo "000")"
+    RAW_JSON="$(cat "${HTTP_TMP}")"
+    rm -f "${HTTP_TMP}"
+
+    if [[ "${HTTP_CODE}" != "200" ]]; then
+      echo "    Controller returned HTTP ${HTTP_CODE} from ${BASE_URL}/api/control/status"
+      if [[ -n "${RAW_JSON}" ]]; then
+        echo "    Response: ${RAW_JSON:0:400}"
+      fi
+      exit 0
+    fi
+
     python3 - "${RAW_JSON}" <<'PY'
 import json, sys
-raw = sys.argv[1]
-try:
-    r = json.loads(raw)
-except Exception:
-    print("Controller warming up — retry in 15 seconds.")
-    sys.exit(0)
-if not r or "workflows" not in r:
-    print("Controller warming up — retry in 15 seconds.")
-    sys.exit(0)
-
+r = json.loads(sys.argv[1])
 print(f"    Campaign Day       : Day {r.get('campaignDay')} of {r.get('targetCampaignDays')} (Streak: {r.get('activeStreakDays')}d)")
 print(f"    Daily Target Band  : ${r.get('dailyTargetFloorUsd', 1.03):.2f} Floor — ${r.get('dailyHardLimitUsd', 1.10):.2f} Hard Cap / workflow")
 print(f"    Today Total Spend  : ${r.get('totalDailySpendUsd', 0):.4f} USD")
@@ -90,9 +116,13 @@ PY
     for s in "${WORKERS[@]}"; do
       RG="rg-${PREFIX}-${s}"
       APP="func-${PREFIX}-${s}"
-      HOST="$(az functionapp show -g "${RG}" -n "${APP}" --query defaultHostName -o tsv)"
-      WKEY="$(az functionapp keys list -g "${RG}" -n "${APP}" --query masterKey -o tsv)"
-      echo "    Dispatching async tick to ${APP} ..."
+      HOST="$(get_site_prop "${RG}" "${APP}" "defaultHostName")"
+      WKEY="$(get_app_master_key "${RG}" "${APP}")"
+      if [[ -z "${HOST}" ]]; then
+        echo "    WARNING: Could not resolve defaultHostName for ${APP}"
+        continue
+      fi
+      echo "    Dispatching async tick to ${APP} (${HOST}) ..."
       nohup curl -fsSL -X POST "https://${HOST}/api/tick?code=${WKEY}" >/dev/null 2>&1 &
     done
     echo "==> Dispatched! Run 'bash infra/ops.sh status' in ~60-90 seconds to watch daily spend climb toward \$1.03."
@@ -101,13 +131,13 @@ PY
   enforce)
     echo "==> Running immediate budget enforcement check..."
     IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
-    curl -fsSL -X POST "${BASE_URL}/api/control/enforce?code=${KEY}" | python3 -m json.tool
+    curl -sSL -X POST "${BASE_URL}/api/control/enforce?code=${KEY}" | python3 -m json.tool
     ;;
 
   report)
     echo "==> Generating and dispatching Daily Status Report now..."
     IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
-    curl -fsSL -X POST "${BASE_URL}/api/control/report?code=${KEY}" | python3 -m json.tool
+    curl -sSL -X POST "${BASE_URL}/api/control/report?code=${KEY}" | python3 -m json.tool
     ;;
 
   *)
