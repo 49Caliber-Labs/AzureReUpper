@@ -6,11 +6,16 @@ param campaignStartDate string
 param dailyHardLimitUsd string
 param dailySoftLimitUsd string
 param globalCampaignCapUsd string
+param openAiModelName string
+param openAiModelVersion string
+param openAiModelSku string
+param openAiCapacity int
 param reportWebhookUrl string
 param reportEmailTo string
 
 var uniqueSuffix = substring(uniqueString(resourceGroup().id, prefix), 0, 6)
-var storageName = toLower(take(replace('st${prefix}${uniqueSuffix}', '-', ''), 24))
+var cleanPrefix = toLower(replace(prefix, '-', ''))
+var storageName = take('st${cleanPrefix}${uniqueSuffix}', 24)
 var openAiName = 'cog-${prefix}-${uniqueSuffix}'
 var logWorkspaceName = 'log-${prefix}-${uniqueSuffix}'
 var appInsightsName = 'appi-${prefix}-${uniqueSuffix}'
@@ -78,7 +83,7 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
-resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-04-01-preview' = {
+resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-10-01' = {
   name: openAiName
   location: location
   kind: 'OpenAI'
@@ -91,18 +96,18 @@ resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-04-01-preview'
   }
 }
 
-resource gpt4oMiniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-04-01-preview' = {
+resource aiModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: openAiAccount
-  name: 'gpt-4o-mini'
+  name: openAiModelName
   sku: {
-    name: 'GlobalStandard'
-    capacity: 10
+    name: openAiModelSku
+    capacity: openAiCapacity
   }
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-4o-mini'
-      version: '2024-07-18'
+      name: openAiModelName
+      version: openAiModelVersion
     }
   }
 }
@@ -148,7 +153,7 @@ resource ctrlFunc 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'AZURE_LOCATION', value: location }
         { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorage.name }
         { name: 'AZURE_OPENAI_ENDPOINT', value: openAiAccount.properties.endpoint }
-        { name: 'AZURE_OPENAI_DEPLOYMENT', value: 'gpt-4o-mini' }
+        { name: 'AZURE_OPENAI_DEPLOYMENT', value: aiModelDeployment.name }
         { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
         { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
         { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
@@ -189,3 +194,4 @@ output controllerPrincipalId string = ctrlFunc.identity.principalId
 output sharedStorageAccountName string = sharedStorage.name
 output openAiAccountName string = openAiAccount.name
 output openAiEndpoint string = openAiAccount.properties.endpoint
+output openAiDeploymentName string = aiModelDeployment.name

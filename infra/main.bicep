@@ -20,6 +20,18 @@ param dailySoftLimitUsd string = '0.85'
 @description('Global 60-day campaign hard cap in USD (< $500 tier qualification ceiling).')
 param globalCampaignCapUsd string = '450.00'
 
+@description('Active non-deprecated Azure OpenAI model name available in the target region.')
+param openAiModelName string = 'gpt-4.1-mini'
+
+@description('Active non-deprecated Azure OpenAI model version.')
+param openAiModelVersion string = '2025-04-14'
+
+@description('Azure OpenAI deployment SKU name (e.g. GlobalStandard or Standard).')
+param openAiModelSku string = 'GlobalStandard'
+
+@description('Azure OpenAI deployment capacity (tokens per minute in thousands).')
+param openAiCapacity int = 10
+
 @description('Optional webhook URL (Discord, Slack, Microsoft Teams, or JSON) for daily status reports.')
 param reportWebhookUrl string = ''
 
@@ -70,6 +82,10 @@ module controlPlane './modules/control-plane.bicep' = {
     dailyHardLimitUsd: dailyHardLimitUsd
     dailySoftLimitUsd: dailySoftLimitUsd
     globalCampaignCapUsd: globalCampaignCapUsd
+    openAiModelName: openAiModelName
+    openAiModelVersion: openAiModelVersion
+    openAiModelSku: openAiModelSku
+    openAiCapacity: openAiCapacity
     reportWebhookUrl: reportWebhookUrl
     reportEmailTo: reportEmailTo
   }
@@ -87,6 +103,7 @@ module workerApps './modules/worker-app.bicep' = [for (wf, idx) in workflows: {
     tenantId: subscription().tenantId
     sharedStorageAccountName: controlPlane.outputs.sharedStorageAccountName
     openAiEndpoint: controlPlane.outputs.openAiEndpoint
+    openAiDeploymentName: controlPlane.outputs.openAiDeploymentName
     campaignStartDate: campaignStartDate
     dailyHardLimitUsd: dailyHardLimitUsd
     dailySoftLimitUsd: dailySoftLimitUsd
@@ -153,4 +170,5 @@ module workerSharedAccess './modules/shared-access-rbac.bicep' = [for (wf, idx) 
 output controlPlaneFunctionApp string = controlPlane.outputs.controllerFunctionAppName
 output sharedStorageAccount string = controlPlane.outputs.sharedStorageAccountName
 output openAiEndpoint string = controlPlane.outputs.openAiEndpoint
+output openAiDeployment string = controlPlane.outputs.openAiDeploymentName
 output workerResourceGroups array = [for wf in workflows: 'rg-${prefix}-${wf.shortCode}']

@@ -73,6 +73,16 @@ const SynthesisSchema = z.object({
   executiveSummary: z.string().max(400),
 });
 
+function isReasoningDeployment(deploymentName: string): boolean {
+  const lower = deploymentName.toLowerCase();
+  return (
+    lower.startsWith('gpt-5') ||
+    lower.startsWith('o1') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4')
+  );
+}
+
 export class AzureAiFoundryClient implements AiInferenceClient {
   private readonly endpoint: string;
   private readonly deployment: string;
@@ -124,19 +134,27 @@ export class AzureAiFoundryClient implements AiInferenceClient {
     const headers = await this.authHeaders();
     const url = `${this.endpoint}/openai/deployments/${encodeURIComponent(this.deployment)}/chat/completions?api-version=${encodeURIComponent(this.apiVersion)}`;
 
+    const reasoning = isReasoningDeployment(this.deployment);
+    const requestBody: Record<string, unknown> = {
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      response_format: { type: 'json_object' },
+    };
+
+    if (reasoning) {
+      requestBody['max_completion_tokens'] = Math.max(maxTokens * 4, 800);
+    } else {
+      requestBody['temperature'] = 0.1;
+      requestBody['max_tokens'] = maxTokens;
+    }
+
     const res = await this.transport<ChatCompletionResponse>({
       method: 'POST',
       url,
       headers,
-      body: {
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        temperature: 0.1,
-        max_tokens: maxTokens,
-        response_format: { type: 'json_object' },
-      },
+      body: requestBody,
     });
 
     const rawContent = res.data.choices?.[0]?.message?.content ?? '{}';

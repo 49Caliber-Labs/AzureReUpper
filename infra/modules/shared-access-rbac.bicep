@@ -7,7 +7,7 @@ resource sharedStorage 'Microsoft.Storage/storageAccounts@2023-05-01' existing =
   name: sharedStorageAccountName
 }
 
-resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-04-01-preview' existing = {
+resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = {
   name: openAiAccountName
 }
 

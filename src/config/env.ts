@@ -51,7 +51,7 @@ const EnvSchema = z.object({
     .default('incoming,documents,exports,logs-staging'),
 
   AZURE_OPENAI_ENDPOINT: z.string().default(''),
-  AZURE_OPENAI_DEPLOYMENT: z.string().default('gpt-4o-mini'),
+  AZURE_OPENAI_DEPLOYMENT: z.string().default('gpt-4.1-mini'),
   AZURE_OPENAI_API_VERSION: z.string().default('2024-10-21'),
   AZURE_OPENAI_API_KEY: z.string().default(''),
 

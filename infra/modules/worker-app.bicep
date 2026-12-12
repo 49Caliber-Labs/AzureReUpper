@@ -6,13 +6,16 @@ param subscriptionId string
 param tenantId string
 param sharedStorageAccountName string
 param openAiEndpoint string
+param openAiDeploymentName string
 param campaignStartDate string
 param dailyHardLimitUsd string
 param dailySoftLimitUsd string
 param globalCampaignCapUsd string
 
 var uniqueSuffix = substring(uniqueString(resourceGroup().id, prefix, shortCode), 0, 6)
-var hostStorageName = toLower(take(replace('st${prefix}${shortCode}${uniqueSuffix}', '-', ''), 24))
+var cleanPrefix = toLower(replace(prefix, '-', ''))
+var cleanShort = toLower(replace(shortCode, '-', ''))
+var hostStorageName = take('st${cleanPrefix}${cleanShort}${uniqueSuffix}', 24)
 var planName = 'plan-${prefix}-${shortCode}'
 var funcName = 'func-${prefix}-${shortCode}'
 
@@ -77,7 +80,7 @@ resource workerFunc 'Microsoft.Web/sites@2023-12-01' = {
         { name: 'AZURE_LOCATION', value: location }
         { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorageAccountName }
         { name: 'AZURE_OPENAI_ENDPOINT', value: openAiEndpoint }
-        { name: 'AZURE_OPENAI_DEPLOYMENT', value: 'gpt-4o-mini' }
+        { name: 'AZURE_OPENAI_DEPLOYMENT', value: openAiDeploymentName }
         { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
         { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
         { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
