@@ -34,9 +34,9 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     shortCode: 'wf01',
     index: 1,
     displayName: 'Blob Tier & Prefix Organizer',
-    azureServiceCategory: 'Azure Blob Storage (Microsoft.Storage)',
-    scheduleCron: '0 10 */2 * * *',
-    description: 'Classifies unindexed blobs, applies structured taxonomy metadata, and transitions stale (>30d/>90d) blobs to Cool/Archive tiers.',
+    azureServiceCategory: 'Azure Blob Storage + AI Foundry Lifecycle',
+    scheduleCron: '0 4 * * * *',
+    description: 'Classifies unindexed blobs, applies structured taxonomy metadata, transitions stale (>30d/>90d) blobs to Cool/Archive tiers, and synthesizes storage tiering dossiers.',
     reversibleMode: 'Non-destructive tier transitions and reversible metadata tags',
   },
   {
@@ -45,8 +45,8 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     index: 2,
     displayName: 'AI Foundry Document & Asset Tagger',
     azureServiceCategory: 'Azure AI Foundry / Azure OpenAI (Microsoft.CognitiveServices)',
-    scheduleCron: '0 20 */2 * * *',
-    description: 'Extracts semantic category, project owner, and retention class from untagged text/JSON/markdown blobs using token-capped AI completions.',
+    scheduleCron: '0 12 * * * *',
+    description: 'Extracts semantic category, project owner, and retention class from untagged text/JSON/markdown blobs and builds deep content taxonomy ledgers.',
     reversibleMode: 'Writes non-destructive blob metadata and Table index entries',
   },
   {
@@ -54,8 +54,8 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     shortCode: 'wf03',
     index: 3,
     displayName: 'Content Hash Deduplication Auditor',
-    azureServiceCategory: 'Azure Storage & Data Tables (Microsoft.Storage)',
-    scheduleCron: '0 30 */3 * * *',
+    azureServiceCategory: 'Azure Storage + AI Dedup Governance',
+    scheduleCron: '0 20 * * * *',
     description: 'Computes SHA-256 / Content-MD5 digests across target containers and relocates duplicate copies to a reversible .quarantine-duplicates/ prefix.',
     reversibleMode: 'Reversible prefix relocation with full restore manifest; zero deletes',
   },
@@ -64,8 +64,8 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     shortCode: 'wf04',
     index: 4,
     displayName: 'Orphaned Resource & Snapshot Janitor',
-    azureServiceCategory: 'Azure Resource Graph (Microsoft.ResourceGraph)',
-    scheduleCron: '0 40 */4 * * *',
+    azureServiceCategory: 'Azure Resource Graph + AI Infrastructure Audit',
+    scheduleCron: '0 28 * * * *',
     description: 'Queries Resource Graph for unattached managed disks, orphaned NICs, unassociated public IPs, and aged snapshots (>60d), tagging them for hygiene.',
     reversibleMode: 'Applies non-destructive azurereupper:* governance tags',
   },
@@ -74,8 +74,8 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     shortCode: 'wf05',
     index: 5,
     displayName: 'Diagnostic Log Compactor & Archiver',
-    azureServiceCategory: 'Azure Monitor / Storage Archive (Microsoft.Insights)',
-    scheduleCron: '0 50 */3 * * *',
+    azureServiceCategory: 'Azure Monitor / Storage Gzip + AI Telemetry Synthesis',
+    scheduleCron: '0 36 * * * *',
     description: 'Compacts fragmented diagnostic and staging JSON logs into gzipped NDJSON date-partitioned archives (yyyy/MM/dd/) and stages originals for cooldown.',
     reversibleMode: 'Creates verified .ndjson.gz archive before moving raw fragments to .archived-staging/',
   },
@@ -85,7 +85,7 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     index: 6,
     displayName: 'AI Advisor & FinOps Hygiene Synthesizer',
     azureServiceCategory: 'Azure Advisor + Azure AI Foundry (Microsoft.Advisor)',
-    scheduleCron: '0 15 */4 * * *',
+    scheduleCron: '0 44 * * * *',
     description: 'Ingests live Azure Advisor Cost, Performance, and Operational recommendations and synthesizes ranked remediation playbooks via Azure AI Foundry.',
     reversibleMode: 'Persists prioritized remediation ledger and non-destructive resource tags',
   },
@@ -94,8 +94,8 @@ export const WORKFLOW_REGISTRY: readonly WorkflowDefinition[] = [
     shortCode: 'wf07',
     index: 7,
     displayName: 'Security, TLS & RBAC Posture Auditor',
-    azureServiceCategory: 'Defender / Key Vault / RBAC (Microsoft.Authorization)',
-    scheduleCron: '0 25 */4 * * *',
+    azureServiceCategory: 'Defender / RBAC Posture + AI Compliance Synthesis',
+    scheduleCron: '0 52 * * * *',
     description: 'Audits Storage public-access/TLS flags, Key Vault hygiene, and broad RBAC assignments, stamping compliance posture tags and drift alerts.',
     reversibleMode: 'Read-first audit with non-destructive compliance tags',
   },
@@ -108,6 +108,7 @@ export interface UsageIncrement {
   readonly storageWriteOps?: number;
   readonly storageBytesProcessed?: number;
   readonly aiPromptTokens?: number;
+  readonly aiCachedPromptTokens?: number;
   readonly aiCompletionTokens?: number;
   readonly armApiCalls?: number;
   readonly resourceGraphQueries?: number;
@@ -122,6 +123,7 @@ export interface WorkflowDailyLedger {
   itemsOrganized: number;
   bytesReclaimedOrArchived: number;
   aiPromptTokens: number;
+  aiCachedPromptTokens?: number;
   aiCompletionTokens: number;
   storageReadOps: number;
   storageWriteOps: number;
@@ -161,6 +163,7 @@ export interface CampaignState {
   cumulativeControlPlaneSpendUsd: number;
   cumulativeTotalSpendUsd: number;
   globalCapUsd: number;
+  dailyTargetFloorUsd: number;
   dailyHardLimitUsd: number;
   dailySoftLimitUsd: number;
   campaignCompleted: boolean;
@@ -203,6 +206,7 @@ export interface DailyStatusReport {
   readonly cumulativeTotalSpendUsd: number;
   readonly projected60DaySpendUsd: number;
   readonly globalCapUsd: number;
+  readonly dailyTargetFloorUsd: number;
   readonly dailyHardLimitUsd: number;
   readonly controlPlaneDailySpendUsd: number;
   readonly totalDailySpendUsd: number;

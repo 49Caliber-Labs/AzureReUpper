@@ -21,26 +21,32 @@ param nodeRuntimeVersion string = '22'
 @description('Start date (YYYY-MM-DD UTC) of the 60-day autonomous run.')
 param campaignStartDate string = '2026-12-12'
 
-@description('Daily hard spend ceiling in USD per individual workflow.')
-param dailyHardLimitUsd string = '1.00'
+@description('Daily minimum spend floor in USD per individual workflow to clear $1.00/day Azure minimum.')
+param dailyTargetFloorUsd string = '1.03'
 
-@description('Daily soft real-time meter cutoff in USD per workflow (absorbs Cost Management latency).')
-param dailySoftLimitUsd string = '0.85'
+@description('Daily soft real-time meter cutoff in USD per workflow.')
+param dailySoftLimitUsd string = '1.06'
+
+@description('Daily hard spend ceiling in USD per individual workflow ($1.10 * 7 * 60 = $462 < $500).')
+param dailyHardLimitUsd string = '1.10'
 
 @description('Global 60-day campaign hard cap in USD (< $500 tier qualification ceiling).')
-param globalCampaignCapUsd string = '450.00'
+param globalCampaignCapUsd string = '480.00'
 
 @description('Active non-deprecated Azure OpenAI model name available in the target region.')
-param openAiModelName string = 'gpt-4.1-mini'
+param openAiModelName string = 'gpt-5.4-mini'
 
 @description('Active non-deprecated Azure OpenAI model version.')
-param openAiModelVersion string = '2025-04-14'
+param openAiModelVersion string = '2026-03-17'
 
-@description('Azure OpenAI deployment SKU name (e.g. GlobalStandard or Standard).')
-param openAiModelSku string = 'GlobalStandard'
+@description('Azure OpenAI deployment SKU name (e.g. DataZoneStandard or GlobalStandard).')
+param openAiModelSku string = 'DataZoneStandard'
 
-@description('Azure OpenAI deployment capacity (tokens per minute in thousands).')
+@description('Control Plane OpenAI deployment capacity (TPM in thousands).')
 param openAiCapacity int = 10
+
+@description('Per-worker dedicated OpenAI deployment capacity (TPM in thousands; 7 workers).')
+param workerOpenAiCapacity int = 20
 
 @description('Optional webhook URL (Discord, Slack, Microsoft Teams, or JSON) for daily status reports.')
 param reportWebhookUrl string = ''
@@ -75,6 +81,7 @@ resource workerRgs 'Microsoft.Resources/resourceGroups@2023-07-01' = [for wf in 
     system: prefix
     role: 'worker'
     workflowId: wf.id
+    dailyFloorUsd: dailyTargetFloorUsd
     dailyCapUsd: dailyHardLimitUsd
     managedBy: 'AzureReUpper'
   }
@@ -91,6 +98,7 @@ module controlPlane './modules/control-plane.bicep' = {
     subscriptionId: subscription().subscriptionId
     tenantId: subscription().tenantId
     campaignStartDate: campaignStartDate
+    dailyTargetFloorUsd: dailyTargetFloorUsd
     dailyHardLimitUsd: dailyHardLimitUsd
     dailySoftLimitUsd: dailySoftLimitUsd
     globalCampaignCapUsd: globalCampaignCapUsd
@@ -116,9 +124,12 @@ module workerApps './modules/worker-app.bicep' = [for (wf, idx) in workflows: {
     subscriptionId: subscription().subscriptionId
     tenantId: subscription().tenantId
     sharedStorageAccountName: controlPlane.outputs.sharedStorageAccountName
-    openAiEndpoint: controlPlane.outputs.openAiEndpoint
-    openAiDeploymentName: controlPlane.outputs.openAiDeploymentName
+    openAiModelName: openAiModelName
+    openAiModelVersion: openAiModelVersion
+    openAiModelSku: openAiModelSku
+    workerOpenAiCapacity: workerOpenAiCapacity
     campaignStartDate: campaignStartDate
+    dailyTargetFloorUsd: dailyTargetFloorUsd
     dailyHardLimitUsd: dailyHardLimitUsd
     dailySoftLimitUsd: dailySoftLimitUsd
     globalCampaignCapUsd: globalCampaignCapUsd
@@ -169,7 +180,7 @@ resource workerTagBindings 'Microsoft.Authorization/roleAssignments@2022-04-01' 
   }
 }]
 
-// Grant all 7 workers access to shared state tables, workspace blobs, and Azure AI Foundry inside ctrlRg
+// Grant all 7 workers access to shared state tables & workspace blobs inside ctrlRg
 module workerSharedAccess './modules/shared-access-rbac.bicep' = [for (wf, idx) in workflows: {
   name: 'rbac-shared-${prefix}-${wf.shortCode}'
   scope: ctrlRg
@@ -185,6 +196,5 @@ output deployedLocation string = location
 output deployedComputePlanSku string = computePlanSku
 output controlPlaneFunctionApp string = controlPlane.outputs.controllerFunctionAppName
 output sharedStorageAccount string = controlPlane.outputs.sharedStorageAccountName
-output openAiEndpoint string = controlPlane.outputs.openAiEndpoint
-output openAiDeployment string = controlPlane.outputs.openAiDeploymentName
+output acsSenderAddress string = controlPlane.outputs.acsSenderEmail
 output workerResourceGroups array = [for wf in workflows: 'rg-${prefix}-${wf.shortCode}']

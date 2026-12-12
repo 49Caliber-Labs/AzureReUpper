@@ -287,6 +287,7 @@ class DeterministicAiClient implements AiInferenceClient {
       summary: 'System specification document for cloud FinOps automation.',
       usage: {
         promptTokens: 220,
+        cachedPromptTokens: 0,
         completionTokens: 65,
         totalTokens: 285,
       },
@@ -307,8 +308,37 @@ class DeterministicAiClient implements AiInferenceClient {
       executiveSummary: 'Apply reversible storage tiering on stlegacy01.',
       usage: {
         promptTokens: 310,
+        cachedPromptTokens: 0,
         completionTokens: 110,
         totalTokens: 420,
+      },
+    };
+  }
+
+  public async synthesizeDeepGovernanceDossier(params: {
+    workflowId: string;
+    displayName: string;
+    dateUtc: string;
+    passNumber: number;
+  }) {
+    return {
+      auditBatchId: `${params.workflowId}-${params.dateUtc}-${params.passNumber}`,
+      executiveSummary: `Governance dossier pass ${params.passNumber} for ${params.displayName}.`,
+      controls: [
+        {
+          controlId: 'CTRL-01',
+          domain: 'FinOps',
+          riskVector: 'Untiered storage blobs',
+          diagnosticCheck: 'Inspect lastModified > 30d',
+          reversibleRemediation: 'Set Cool tier',
+          verificationQuery: 'Resources | count',
+        },
+      ],
+      usage: {
+        promptTokens: 2_000,
+        cachedPromptTokens: 0,
+        completionTokens: 12_000, // ~$0.061/pass on gpt-5.4-mini DataZoneStandard -> 17 passes = $1.038 inside [$1.03, $1.10]
+        totalTokens: 14_000,
       },
     };
   }
@@ -352,8 +382,14 @@ test('All 7 autonomous workflows execute non-destructively and record metered sp
       const res = await orchestrator.runWorkflow(def.id, now);
       assert.equal(res.skippedDueToBudget, false, `${def.id} should execute`);
       assert.ok(
-        res.postRunLedger.estimatedSpendUsd > 0,
-        `${def.id} should record positive metered spend`,
+        res.postRunLedger.effectiveSpendUsd >= 1.03 &&
+          res.postRunLedger.effectiveSpendUsd <= 1.1,
+        `${def.id} should pace daily spend into [$1.03, $1.10] (got $${res.postRunLedger.effectiveSpendUsd})`,
+      );
+      assert.equal(
+        res.postRunLedger.status,
+        'STOPPED_DAILY_BUDGET',
+        `${def.id} should suspend for remainder of UTC day once [$1.03, $1.10] target is reached`,
       );
     }
 
@@ -394,20 +430,21 @@ test('Per-workflow $1/day circuit breaker isolates single over-budget workflow, 
       AZUREREUPPER_RESOURCE_PREFIX: 'reup',
       AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
       AZUREREUPPER_CAMPAIGN_DAYS: '60',
-      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.00',
-      AZUREREUPPER_DAILY_SOFT_LIMIT_USD: '0.85',
-      AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD: '450.00',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '1.03',
+      AZUREREUPPER_DAILY_SOFT_LIMIT_USD: '1.06',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+      AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD: '480.00',
     });
 
     const stateStore = new FileBackedStateStore(tmpDir);
     const arm = new FakeArmControl();
     const orchestrator = new CampaignOrchestrator({ config, stateStore, arm });
 
-    // Day 1: WF02 hits $1.04 in Azure Cost Management while WF01..WF07 others are at $0.12
-    arm.rgDailyCostUsd.set('rg-reup-wf02', 1.04);
-    arm.rgDailyCostUsd.set('rg-reup-wf01', 0.12);
-    arm.rgLifetimeCostUsd.set('rg-reup-wf02', 1.04);
-    arm.rgLifetimeCostUsd.set('rg-reup-wf01', 0.12);
+    // Day 1: WF02 hits $1.11 in Azure Cost Management while WF01..WF07 others are at $0.42
+    arm.rgDailyCostUsd.set('rg-reup-wf02', 1.11);
+    arm.rgDailyCostUsd.set('rg-reup-wf01', 0.42);
+    arm.rgLifetimeCostUsd.set('rg-reup-wf02', 1.11);
+    arm.rgLifetimeCostUsd.set('rg-reup-wf01', 0.42);
 
     const day1Summary = await orchestrator.enforceBudgets(
       new Date('2026-12-12T16:15:00Z'),

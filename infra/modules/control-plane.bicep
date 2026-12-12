@@ -9,6 +9,7 @@ param nodeRuntimeVersion string = '22'
 param subscriptionId string
 param tenantId string
 param campaignStartDate string
+param dailyTargetFloorUsd string
 param dailyHardLimitUsd string
 param dailySoftLimitUsd string
 param globalCampaignCapUsd string
@@ -25,6 +26,8 @@ var storageName = take('st${cleanPrefix}${uniqueSuffix}', 24)
 var openAiName = 'cog-${prefix}-${uniqueSuffix}'
 var logWorkspaceName = 'log-${prefix}-${uniqueSuffix}'
 var appInsightsName = 'appi-${prefix}-${uniqueSuffix}'
+var emailServiceName = 'acs-email-${prefix}-${uniqueSuffix}'
+var commServiceName = 'acs-${prefix}-${uniqueSuffix}'
 var planName = 'plan-${prefix}-ctrl'
 var funcName = 'func-${prefix}-ctrl'
 var isFlex = computePlanSku == 'FC1'
@@ -91,6 +94,36 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
+// Automated Zero-Password Daily Email Transport (Azure Communication Services + Free Managed Domain)
+resource emailService 'Microsoft.Communication/emailServices@2023-04-01' = {
+  name: emailServiceName
+  location: 'global'
+  properties: {
+    dataLocation: 'United States'
+  }
+}
+
+resource emailDomain 'Microsoft.Communication/emailServices/domains@2023-04-01' = {
+  parent: emailService
+  name: 'AzureManagedDomain'
+  location: 'global'
+  properties: {
+    domainManagement: 'AzureManaged'
+    userEngagementTracking: 'Disabled'
+  }
+}
+
+resource commService 'Microsoft.Communication/communicationServices@2023-04-01' = {
+  name: commServiceName
+  location: 'global'
+  properties: {
+    dataLocation: 'United States'
+    linkedDomains: [
+      emailDomain.id
+    ]
+  }
+}
+
 resource openAiAccount 'Microsoft.CognitiveServices/accounts@2024-10-01' = {
   name: openAiName
   location: location
@@ -137,6 +170,8 @@ resource ctrlPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
 }
 
 var storageConnString = 'DefaultEndpointsProtocol=https;AccountName=${sharedStorage.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${sharedStorage.listKeys().keys[0].value}'
+var acsEndpointUrl = 'https://${commService.properties.hostName}'
+var acsSenderEmail = 'DoNotReply@${emailDomain.properties.fromSenderDomain}'
 
 var baseAppSettings = [
   { name: 'AzureWebJobsStorage', value: storageConnString }
@@ -149,13 +184,17 @@ var baseAppSettings = [
   { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorage.name }
   { name: 'AZURE_OPENAI_ENDPOINT', value: openAiAccount.properties.endpoint }
   { name: 'AZURE_OPENAI_DEPLOYMENT', value: aiModelDeployment.name }
+  { name: 'AZURE_OPENAI_MODEL_SKU', value: openAiModelSku }
   { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
   { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
+  { name: 'AZUREREUPPER_DAILY_TARGET_FLOOR_USD', value: dailyTargetFloorUsd }
   { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
   { name: 'AZUREREUPPER_DAILY_SOFT_LIMIT_USD', value: dailySoftLimitUsd }
   { name: 'AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD', value: globalCampaignCapUsd }
   { name: 'AZUREREUPPER_REPORT_WEBHOOK_URL', value: reportWebhookUrl }
   { name: 'AZUREREUPPER_EMAIL_TO', value: reportEmailTo }
+  { name: 'AZUREREUPPER_ACS_ENDPOINT', value: acsEndpointUrl }
+  { name: 'AZUREREUPPER_ACS_SENDER_ADDRESS', value: acsSenderEmail }
 ]
 
 var modeAppSettings = isFlex ? [
@@ -211,6 +250,7 @@ resource ctrlFunc 'Microsoft.Web/sites@2024-04-01' = {
 
 var blobDataContributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
 var tableDataContributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3')
+var contributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')
 
 resource ctrlBlobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(sharedStorage.id, ctrlFunc.id, 'ctrl-blob')
@@ -232,9 +272,20 @@ resource ctrlTableRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+resource ctrlAcsRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(commService.id, ctrlFunc.id, 'ctrl-acs-send')
+  scope: commService
+  properties: {
+    roleDefinitionId: contributorRole
+    principalId: ctrlFunc.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output controllerFunctionAppName string = ctrlFunc.name
 output controllerPrincipalId string = ctrlFunc.identity.principalId
 output sharedStorageAccountName string = sharedStorage.name
 output openAiAccountName string = openAiAccount.name
 output openAiEndpoint string = openAiAccount.properties.endpoint
 output openAiDeploymentName string = aiModelDeployment.name
+output acsSenderEmail string = acsSenderEmail

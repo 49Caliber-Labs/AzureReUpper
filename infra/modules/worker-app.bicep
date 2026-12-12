@@ -11,9 +11,12 @@ param workflowId string
 param subscriptionId string
 param tenantId string
 param sharedStorageAccountName string
-param openAiEndpoint string
-param openAiDeploymentName string
+param openAiModelName string
+param openAiModelVersion string
+param openAiModelSku string
+param workerOpenAiCapacity int
 param campaignStartDate string
+param dailyTargetFloorUsd string
 param dailyHardLimitUsd string
 param dailySoftLimitUsd string
 param globalCampaignCapUsd string
@@ -22,6 +25,7 @@ var uniqueSuffix = substring(uniqueString(resourceGroup().id, prefix, shortCode)
 var cleanPrefix = toLower(replace(prefix, '-', ''))
 var cleanShort = toLower(replace(shortCode, '-', ''))
 var hostStorageName = take('st${cleanPrefix}${cleanShort}${uniqueSuffix}', 24)
+var workerOpenAiName = 'cog-${prefix}-${shortCode}-${uniqueSuffix}'
 var planName = 'plan-${prefix}-${shortCode}'
 var funcName = 'func-${prefix}-${shortCode}'
 var isFlex = computePlanSku == 'FC1'
@@ -54,6 +58,40 @@ resource workerDeployContainer 'Microsoft.Storage/storageAccounts/blobServices/c
   }
 }
 
+// Dedicated per-workflow Azure AI Foundry / OpenAI resource so each RG independently bills [$1.03, $1.10]/day
+resource workerOpenAiAccount 'Microsoft.CognitiveServices/accounts@2024-10-01' = {
+  name: workerOpenAiName
+  location: location
+  kind: 'OpenAI'
+  sku: {
+    name: 'S0'
+  }
+  tags: {
+    workflowId: workflowId
+    shortCode: shortCode
+  }
+  properties: {
+    customSubDomainName: workerOpenAiName
+    publicNetworkAccess: 'Enabled'
+  }
+}
+
+resource workerAiDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+  parent: workerOpenAiAccount
+  name: openAiModelName
+  sku: {
+    name: openAiModelSku
+    capacity: workerOpenAiCapacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: openAiModelName
+      version: openAiModelVersion
+    }
+  }
+}
+
 resource workerPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
   name: planName
   location: location
@@ -81,10 +119,12 @@ var baseWorkerSettings = [
   { name: 'AZURE_TENANT_ID', value: tenantId }
   { name: 'AZURE_LOCATION', value: location }
   { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorageAccountName }
-  { name: 'AZURE_OPENAI_ENDPOINT', value: openAiEndpoint }
-  { name: 'AZURE_OPENAI_DEPLOYMENT', value: openAiDeploymentName }
+  { name: 'AZURE_OPENAI_ENDPOINT', value: workerOpenAiAccount.properties.endpoint }
+  { name: 'AZURE_OPENAI_DEPLOYMENT', value: workerAiDeployment.name }
+  { name: 'AZURE_OPENAI_MODEL_SKU', value: openAiModelSku }
   { name: 'AZUREREUPPER_CAMPAIGN_START_DATE', value: campaignStartDate }
   { name: 'AZUREREUPPER_CAMPAIGN_DAYS', value: '60' }
+  { name: 'AZUREREUPPER_DAILY_TARGET_FLOOR_USD', value: dailyTargetFloorUsd }
   { name: 'AZUREREUPPER_DAILY_HARD_LIMIT_USD', value: dailyHardLimitUsd }
   { name: 'AZUREREUPPER_DAILY_SOFT_LIMIT_USD', value: dailySoftLimitUsd }
   { name: 'AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD', value: globalCampaignCapUsd }
@@ -110,6 +150,7 @@ resource workerFunc 'Microsoft.Web/sites@2024-04-01' = {
   tags: {
     workflowId: workflowId
     shortCode: shortCode
+    dailyFloorUsd: dailyTargetFloorUsd
     dailyCapUsd: dailyHardLimitUsd
   }
   properties: {
@@ -146,5 +187,18 @@ resource workerFunc 'Microsoft.Web/sites@2024-04-01' = {
   }
 }
 
+var openAiUserRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd')
+
+resource workerLocalOpenAiRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(workerOpenAiAccount.id, workerFunc.id, 'local-openai-user')
+  scope: workerOpenAiAccount
+  properties: {
+    roleDefinitionId: openAiUserRole
+    principalId: workerFunc.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output workerFunctionAppName string = workerFunc.name
 output workerPrincipalId string = workerFunc.identity.principalId
+output workerOpenAiEndpoint string = workerOpenAiAccount.properties.endpoint

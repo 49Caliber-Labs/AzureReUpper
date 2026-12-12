@@ -82,7 +82,17 @@ No local Azure CLI required—open **Azure Cloud Shell (Bash)** inside the Azure
 
 ```bash
 git clone https://github.com/49Caliber-Labs/AzureReUpper.git && cd AzureReUpper
-bash ./infra/scripts/deploy-cloudshell.sh --email "jthreet@49caliber.com"
+bash ./infra/deploy.sh jthreet@49caliber.com
+```
+
+### Live Cloud Shell Operator Console (`infra/ops.sh`)
+
+```bash
+bash infra/ops.sh status      # Inspect all 8 Function Apps + live 60-day spend ledger
+bash infra/ops.sh off         # Pause all 7 autonomous workers (add --all to pause controller)
+bash infra/ops.sh on          # Start controller + all 7 autonomous workers
+bash infra/ops.sh kickstart   # Trigger immediate execution tick across all 7 workers
+bash infra/ops.sh report      # Generate & email immediate Daily Status Report
 ```
 
 ---

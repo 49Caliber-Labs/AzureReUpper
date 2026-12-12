@@ -34,7 +34,7 @@ export function renderDailyReportMarkdown(report: DailyStatusReport): string {
     `- **Projected 60-Day Total:** **$${report.projected60DaySpendUsd.toFixed(2)} USD**`,
   );
   lines.push(
-    `- **Per-Workflow Daily Circuit Breaker:** **$${report.dailyHardLimitUsd.toFixed(2)} / day**`,
+    `- **Per-Workflow Daily Target Band:** **$${report.dailyTargetFloorUsd.toFixed(2)} Floor – $${report.dailyHardLimitUsd.toFixed(2)} Hard Cap / day**`,
   );
   lines.push('');
   lines.push('## 7-Workflow Status & Spend Ledger');

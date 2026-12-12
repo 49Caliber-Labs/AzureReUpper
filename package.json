@@ -1,6 +1,6 @@
 {
   "name": "azurereupper",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with per-workflow $1/day circuit breakers, dual-gate cost enforcement, and multi-channel daily telemetry reporting.",
   "license": "MIT",
   "author": "49Caliber Labs",

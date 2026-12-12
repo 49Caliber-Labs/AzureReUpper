@@ -51,7 +51,8 @@ const EnvSchema = z.object({
     .default('incoming,documents,exports,logs-staging'),
 
   AZURE_OPENAI_ENDPOINT: z.string().default(''),
-  AZURE_OPENAI_DEPLOYMENT: z.string().default('gpt-4.1-mini'),
+  AZURE_OPENAI_DEPLOYMENT: z.string().default('gpt-5.4-mini'),
+  AZURE_OPENAI_MODEL_SKU: z.string().default('DataZoneStandard'),
   AZURE_OPENAI_API_VERSION: z.string().default('2024-10-21'),
   AZURE_OPENAI_API_KEY: z.string().default(''),
 
@@ -60,9 +61,13 @@ const EnvSchema = z.object({
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .default(() => new Date().toISOString().slice(0, 10)),
-  AZUREREUPPER_DAILY_HARD_LIMIT_USD: z.coerce.number().positive().max(10).default(1.0),
-  AZUREREUPPER_DAILY_SOFT_LIMIT_USD: z.coerce.number().positive().max(10).default(0.85),
-  AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD: z.coerce.number().positive().max(499.99).default(450.0),
+  // Target daily floor ($1.03) ensures each workflow clears >= $1.00/day on Azure billing
+  AZUREREUPPER_DAILY_TARGET_FLOOR_USD: z.coerce.number().min(0).max(10).default(1.03),
+  // Soft cap ($1.06) and hard cap ($1.10) keep 7 * 60d = $432-$462 + ctrl < $500
+  AZUREREUPPER_DAILY_SOFT_LIMIT_USD: z.coerce.number().positive().max(10).default(1.06),
+  AZUREREUPPER_DAILY_HARD_LIMIT_USD: z.coerce.number().positive().max(10).default(1.1),
+  AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD: z.coerce.number().positive().max(499.99).default(480.0),
+  AZUREREUPPER_MAX_PACING_PASSES_PER_TICK: z.coerce.number().int().min(0).max(100).default(24),
   AZUREREUPPER_DRY_RUN: z
     .string()
     .default('false')
@@ -89,29 +94,88 @@ const EnvSchema = z.object({
 });
 
 export interface UnitPricingTable {
-  /** USD per 1,000 prompt tokens (safety-buffered retail rate for AI Foundry / OpenAI) */
+  /** Exact Azure retail USD per 1,000 uncached prompt tokens */
   readonly aiPromptPer1kTokensUsd: number;
-  /** USD per 1,000 completion tokens */
+  /** Exact Azure retail USD per 1,000 cached prompt tokens */
+  readonly aiCachedPromptPer1kTokensUsd: number;
+  /** Exact Azure retail USD per 1,000 completion/reasoning tokens */
   readonly aiCompletionPer1kTokensUsd: number;
   /** USD per 10,000 Blob/Table write operations */
   readonly storageWritePer10kOpsUsd: number;
   /** USD per 10,000 Blob/Table read/list operations */
   readonly storageReadPer10kOpsUsd: number;
-  /** USD per Function execution + memory safety floor */
+  /** USD per Function execution (0 inside FC1 monthly free grant; minimal safety weight) */
   readonly functionExecFlatUsd: number;
   /** USD per GB processed */
   readonly bandwidthOrArchivePerGbUsd: number;
 }
 
-export const DEFAULT_UNIT_PRICING: UnitPricingTable = {
-  // Intentionally conservative 1.25x retail buffer so internal meter trips BEFORE billing overshoots $1.00
-  aiPromptPer1kTokensUsd: 0.0003,
-  aiCompletionPer1kTokensUsd: 0.0012,
-  storageWritePer10kOpsUsd: 0.065,
-  storageReadPer10kOpsUsd: 0.0055,
-  functionExecFlatUsd: 0.00025,
-  bandwidthOrArchivePerGbUsd: 0.02,
-};
+/**
+ * Resolves exact Azure Retail Prices API token rates (USD per 1,000 tokens)
+ * for GlobalStandard vs DataZoneStandard (1.10x regional data-zone multiplier).
+ */
+export function resolveUnitPricing(modelName: string, modelSku: string): UnitPricingTable {
+  const m = modelName.toLowerCase();
+  const dzMultiplier = modelSku.toLowerCase().includes('datazone') ? 1.1 : 1.0;
+
+  // Base GlobalStandard rates per 1,000 tokens (= per-1M rate / 1,000)
+  let baseIn = 0.00075; // gpt-5.4-mini GlobalStandard ($0.75 / 1M)
+  let baseCachedIn = 0.000075; // ($0.075 / 1M)
+  let baseOut = 0.0045; // gpt-5.4-mini GlobalStandard ($4.50 / 1M)
+
+  if (m.includes('5.4-mini')) {
+    baseIn = 0.00075;
+    baseCachedIn = 0.000075;
+    baseOut = 0.0045;
+  } else if (m.includes('gpt-5-nano')) {
+    baseIn = 0.00005;
+    baseCachedIn = 0.000005;
+    baseOut = 0.0004;
+  } else if (m.includes('gpt-5-mini')) {
+    baseIn = 0.00025;
+    baseCachedIn = 0.000025;
+    baseOut = 0.002;
+  } else if (m.includes('gpt-4.1-nano')) {
+    baseIn = 0.0001;
+    baseCachedIn = 0.000025;
+    baseOut = 0.0004;
+  } else if (m.includes('gpt-4.1-mini')) {
+    baseIn = 0.0004;
+    baseCachedIn = 0.0001;
+    baseOut = 0.0016;
+  } else if (m.includes('gpt-4.1')) {
+    baseIn = 0.002;
+    baseCachedIn = 0.0005;
+    baseOut = 0.008;
+  } else if (m.includes('gpt-4o-mini')) {
+    baseIn = 0.00015;
+    baseCachedIn = 0.000075;
+    baseOut = 0.0006;
+  } else if (m.includes('gpt-4o')) {
+    baseIn = 0.0025;
+    baseCachedIn = 0.00125;
+    baseOut = 0.01;
+  } else if (m.includes('o4-mini')) {
+    baseIn = 0.0011;
+    baseCachedIn = 0.000275;
+    baseOut = 0.0044;
+  }
+
+  return {
+    aiPromptPer1kTokensUsd: Number((baseIn * dzMultiplier).toFixed(7)),
+    aiCachedPromptPer1kTokensUsd: Number((baseCachedIn * dzMultiplier).toFixed(7)),
+    aiCompletionPer1kTokensUsd: Number((baseOut * dzMultiplier).toFixed(7)),
+    storageWritePer10kOpsUsd: 0.055,
+    storageReadPer10kOpsUsd: 0.0044,
+    functionExecFlatUsd: 0.00001,
+    bandwidthOrArchivePerGbUsd: 0.018,
+  };
+}
+
+export const DEFAULT_UNIT_PRICING: UnitPricingTable = resolveUnitPricing(
+  'gpt-5.4-mini',
+  'DataZoneStandard',
+);
 
 export interface AppConfig {
   readonly subscriptionId: string;
@@ -124,13 +188,16 @@ export interface AppConfig {
   readonly targetContainers: string[];
   readonly openAiEndpoint: string;
   readonly openAiDeployment: string;
+  readonly openAiModelSku: string;
   readonly openAiApiVersion: string;
   readonly openAiApiKey: string;
   readonly campaignDays: number;
   readonly campaignStartDateUtc: string;
+  readonly dailyTargetFloorUsd: number;
   readonly dailyHardLimitUsd: number;
   readonly dailySoftLimitUsd: number;
   readonly globalCampaignCapUsd: number;
+  readonly maxPacingPassesPerTick: number;
   readonly dryRun: boolean;
   readonly reportWebhookUrl: string;
   readonly reportWebhookFormat: 'auto' | 'discord' | 'slack' | 'teams' | 'json';
@@ -161,6 +228,12 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
     );
   }
 
+  if (parsed.AZUREREUPPER_DAILY_TARGET_FLOOR_USD > parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD) {
+    throw new ConfigurationError(
+      `AZUREREUPPER_DAILY_TARGET_FLOOR_USD (${parsed.AZUREREUPPER_DAILY_TARGET_FLOOR_USD}) cannot exceed AZUREREUPPER_DAILY_HARD_LIMIT_USD (${parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD}).`,
+    );
+  }
+
   const resolveShortCode = (wf: WorkflowId | WorkflowShortCode): WorkflowShortCode => {
     const found = WORKFLOW_REGISTRY.find((d) => d.id === wf || d.shortCode === wf);
     if (!found) {
@@ -184,13 +257,16 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
       .filter(Boolean),
     openAiEndpoint: parsed.AZURE_OPENAI_ENDPOINT.replace(/\/+$/, ''),
     openAiDeployment: parsed.AZURE_OPENAI_DEPLOYMENT,
+    openAiModelSku: parsed.AZURE_OPENAI_MODEL_SKU,
     openAiApiVersion: parsed.AZURE_OPENAI_API_VERSION,
     openAiApiKey: parsed.AZURE_OPENAI_API_KEY,
     campaignDays: parsed.AZUREREUPPER_CAMPAIGN_DAYS,
     campaignStartDateUtc: parsed.AZUREREUPPER_CAMPAIGN_START_DATE,
+    dailyTargetFloorUsd: parsed.AZUREREUPPER_DAILY_TARGET_FLOOR_USD,
     dailyHardLimitUsd: parsed.AZUREREUPPER_DAILY_HARD_LIMIT_USD,
     dailySoftLimitUsd: parsed.AZUREREUPPER_DAILY_SOFT_LIMIT_USD,
     globalCampaignCapUsd: parsed.AZUREREUPPER_GLOBAL_CAMPAIGN_CAP_USD,
+    maxPacingPassesPerTick: parsed.AZUREREUPPER_MAX_PACING_PASSES_PER_TICK,
     dryRun: parsed.AZUREREUPPER_DRY_RUN,
     reportWebhookUrl: parsed.AZUREREUPPER_REPORT_WEBHOOK_URL,
     reportWebhookFormat: parsed.AZUREREUPPER_REPORT_WEBHOOK_FORMAT,
@@ -207,7 +283,10 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
     dashboardPort: parsed.AZUREREUPPER_DASHBOARD_PORT,
     dashboardToken: parsed.AZUREREUPPER_DASHBOARD_TOKEN,
     localStateDir: parsed.AZUREREUPPER_LOCAL_STATE_DIR,
-    pricing: DEFAULT_UNIT_PRICING,
+    pricing: resolveUnitPricing(
+      parsed.AZURE_OPENAI_DEPLOYMENT,
+      parsed.AZURE_OPENAI_MODEL_SKU,
+    ),
     workerResourceGroup(wf) {
       return `rg-${prefix}-${resolveShortCode(wf)}`;
     },

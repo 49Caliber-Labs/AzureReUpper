@@ -6,8 +6,8 @@ import { resolveWorkflowHandler } from '../workflows/index.js';
 /**
  * Registers Azure Functions v4 triggers dynamically based on AZUREREUPPER_ROLE:
  * - "controller": Registers 15m Budget Enforcer, 00:05 UTC Dawn Re-Arm, 23:50 UTC Daily Reporter, and Control HTTP API.
- * - "worker": Registers ONLY the single assigned workflow's timer trigger (AZUREREUPPER_WORKFLOW_ID),
- *   allowing the Controller to stop an individual worker Function App at $1.00/day without affecting any sibling workflow.
+ * - "worker": Registers ONLY the single assigned workflow's timer trigger + manual tick/health endpoints,
+ *   allowing the Controller to stop an individual worker Function App once it clears [$1.03, $1.10]/day.
  */
 export function registerAzureFunctionsHost(): void {
   const role = (process.env['AZUREREUPPER_ROLE'] ?? 'controller').toLowerCase();
@@ -26,6 +26,23 @@ export function registerAzureFunctionsHost(): void {
         context.log(
           `[${definition.id}] Executed tick: scanned=${result.itemsScanned}, organized=${result.itemsOrganized}, skippedBudget=${result.skippedDueToBudget}, effectiveSpend=$${result.postRunLedger.effectiveSpendUsd.toFixed(4)}`,
         );
+      },
+    });
+
+    app.http(`worker-${definition.shortCode}-tick`, {
+      methods: ['POST'],
+      authLevel: 'function',
+      route: 'tick',
+      handler: async (_req: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> => {
+        const bundle = createRuntimeBundle();
+        const result = await bundle.orchestrator.runWorkflow(definition.id);
+        context.log(
+          `[${definition.id}] On-demand tick complete: effectiveSpend=$${result.postRunLedger.effectiveSpendUsd.toFixed(4)}`,
+        );
+        return {
+          status: 200,
+          jsonBody: result,
+        };
       },
     });
 
@@ -95,6 +112,10 @@ export function registerAzureFunctionsHost(): void {
       if (req.method === 'POST' && action === 'enforce') {
         const summary = await bundle.orchestrator.enforceBudgets();
         return { status: 200, jsonBody: summary };
+      }
+      if (req.method === 'POST' && action === 'rearm') {
+        const rearm = await bundle.orchestrator.rearmForNewUtcDay();
+        return { status: 200, jsonBody: rearm };
       }
       if (req.method === 'POST' && action === 'report') {
         const report = await bundle.orchestrator.buildDailyStatusReport();

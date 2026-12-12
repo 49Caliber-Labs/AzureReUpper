@@ -77,12 +77,26 @@ export class CampaignOrchestrator {
         cumulativeControlPlaneSpendUsd: 0,
         cumulativeTotalSpendUsd: 0,
         globalCapUsd: this.config.globalCampaignCapUsd,
+        dailyTargetFloorUsd: this.config.dailyTargetFloorUsd,
         dailyHardLimitUsd: this.config.dailyHardLimitUsd,
         dailySoftLimitUsd: this.config.dailySoftLimitUsd,
         campaignCompleted: false,
         haltedByGlobalCap: false,
         updatedAtUtc: nowIso,
       };
+      await this.stateStore.saveCampaignState(campaign);
+    } else if (
+      campaign.dailyTargetFloorUsd !== this.config.dailyTargetFloorUsd ||
+      campaign.dailyHardLimitUsd !== this.config.dailyHardLimitUsd ||
+      campaign.dailySoftLimitUsd !== this.config.dailySoftLimitUsd ||
+      campaign.globalCapUsd !== this.config.globalCampaignCapUsd
+    ) {
+      // Keep persisted campaign thresholds synchronized when operator updates min/max settings
+      campaign.dailyTargetFloorUsd = this.config.dailyTargetFloorUsd;
+      campaign.dailyHardLimitUsd = this.config.dailyHardLimitUsd;
+      campaign.dailySoftLimitUsd = this.config.dailySoftLimitUsd;
+      campaign.globalCapUsd = this.config.globalCampaignCapUsd;
+      campaign.updatedAtUtc = nowIso;
       await this.stateStore.saveCampaignState(campaign);
     }
 
@@ -130,7 +144,7 @@ export class CampaignOrchestrator {
 
   /**
    * Runs at 00:05 UTC daily (or automatically on day transition) to re-enable workflows
-   * that were shut down for hitting $1.00 on the PREVIOUS UTC day, maintaining the 60-day streak.
+   * that completed their [$1.03, $1.10] daily window on the PREVIOUS UTC day.
    */
   public async rearmForNewUtcDay(nowUtc = new Date()): Promise<{
     rearmedWorkflows: WorkflowId[];
@@ -150,7 +164,6 @@ export class CampaignOrchestrator {
       };
     }
 
-    // Check if the 60-day campaign window has concluded (e.g. Day 61)
     if (campaignDay > campaign.targetDays) {
       for (const def of WORKFLOW_REGISTRY) {
         const wfState = await this.stateStore.getWorkflowState(def.id);
@@ -241,12 +254,15 @@ export class CampaignOrchestrator {
   }
 
   /**
-   * Executes a single workflow with pre-run, mid-batch, and post-run $1/day budget circuit breakers.
+   * Executes a single workflow's primary cleaning pass AND, if dailyTargetFloorUsd > 0,
+   * runs bounded AI Foundry governance dossier synthesis passes in this workflow's isolated RG
+   * until daily spend lands cleanly inside [$1.03 floor, $1.10 hard cap], then stops for the UTC day.
    */
   public async runWorkflow(
     workflowId: WorkflowId,
     nowUtc = new Date(),
   ): Promise<WorkflowExecutionResult> {
+    const tickWallStartMs = Date.now();
     await this.rearmForNewUtcDay(nowUtc);
     const campaign = await this.ensureInitialized(nowUtc);
     const dateUtc = formatDateUtc(nowUtc);
@@ -257,7 +273,6 @@ export class CampaignOrchestrator {
       (await this.stateStore.getDailyLedger(dateUtc, workflowId)) ??
       createEmptyDailyLedger(workflowId, dateUtc);
 
-    // Pre-execution gate: block immediately if campaign halted/completed or daily budget already tripped
     if (
       campaign.haltedByGlobalCap ||
       campaign.campaignCompleted ||
@@ -283,12 +298,13 @@ export class CampaignOrchestrator {
       ledger,
       this.config.dailySoftLimitUsd,
       this.config.dailyHardLimitUsd,
+      this.config.dailyTargetFloorUsd,
     );
     if (preCheck.shouldStop) {
       await this.tripDailyCircuitBreaker(
         wfState,
         ledger,
-        preCheck.reason ?? 'Daily budget cap reached prior to execution',
+        preCheck.reason ?? 'Daily budget target reached prior to execution',
         nowIso,
       );
       return {
@@ -305,6 +321,7 @@ export class CampaignOrchestrator {
     }
 
     const handler = resolveWorkflowHandler(workflowId);
+    const definition = WORKFLOW_REGISTRY.find((d) => d.id === workflowId)!;
 
     try {
       const output = await handler.execute({
@@ -327,7 +344,14 @@ export class CampaignOrchestrator {
         },
       });
 
-      const incrementUsd = calculateUsageCostUsd(output.usage, this.config.pricing);
+      let totalItemsScanned = output.itemsScanned;
+      let totalItemsOrganized = output.itemsOrganized;
+      let totalBytesProcessed = output.bytesProcessed;
+      const combinedSummaryActions = [...output.summaryActions];
+
+      let accumulatedUsage: UsageIncrement = { ...output.usage };
+      const primaryCostUsd = calculateUsageCostUsd(output.usage, this.config.pricing);
+
       ledger = applyExecutionToLedger(ledger, {
         usage: output.usage,
         itemsScanned: output.itemsScanned,
@@ -341,12 +365,12 @@ export class CampaignOrchestrator {
       wfState.totalLifetimeRuns += 1;
       wfState.totalLifetimeItemsOrganized += output.itemsOrganized;
       wfState.totalLifetimeSpendUsd = Number(
-        (wfState.totalLifetimeSpendUsd + incrementUsd).toFixed(6),
+        (wfState.totalLifetimeSpendUsd + primaryCostUsd).toFixed(6),
       );
       wfState.updatedAtUtc = nowIso;
 
       campaign.cumulativeWorkerSpendUsd = Number(
-        (campaign.cumulativeWorkerSpendUsd + incrementUsd).toFixed(6),
+        (campaign.cumulativeWorkerSpendUsd + primaryCostUsd).toFixed(6),
       );
       campaign.cumulativeTotalSpendUsd = Number(
         (
@@ -359,18 +383,139 @@ export class CampaignOrchestrator {
       await this.stateStore.saveWorkflowState(wfState);
       await this.stateStore.saveCampaignState(campaign);
 
-      // Post-execution gate: immediately trip circuit breaker if this run crossed threshold
+      // Active Floor-to-Ceiling Pacing Loop:
+      // Drives dedicated RG Azure AI Foundry synthesis until daily spend clears dailyTargetFloorUsd ($1.03)
+      // while strictly guarding beneath dailySoftLimitUsd ($1.06) and dailyHardLimitUsd ($1.10).
+      if (
+        !this.config.dryRun &&
+        this.ai &&
+        this.config.dailyTargetFloorUsd > 0 &&
+        this.config.maxPacingPassesPerTick > 0 &&
+        ledger.effectiveSpendUsd < this.config.dailyTargetFloorUsd &&
+        campaign.cumulativeTotalSpendUsd < this.config.globalCampaignCapUsd
+      ) {
+        let pacingPasses = 0;
+        let totalControlsGenerated = 0;
+        let lastDossierJson = '';
+
+        // Stay well within the 9.5m Function timeout (max 5.5m wall-clock per tick)
+        const maxTickWallMs = 330_000;
+
+        while (
+          pacingPasses < this.config.maxPacingPassesPerTick &&
+          ledger.effectiveSpendUsd < this.config.dailyTargetFloorUsd &&
+          ledger.estimatedSpendUsd < this.config.dailySoftLimitUsd &&
+          campaign.cumulativeTotalSpendUsd < this.config.globalCampaignCapUsd &&
+          Date.now() - tickWallStartMs < maxTickWallMs
+        ) {
+          pacingPasses += 1;
+          const dossier = await this.ai.synthesizeDeepGovernanceDossier({
+            workflowId,
+            displayName: definition.displayName,
+            dateUtc,
+            passNumber: ledger.runsCount * 100 + pacingPasses,
+            telemetrySnapshot: JSON.stringify({
+              workflowId,
+              dateUtc,
+              itemsScanned: totalItemsScanned,
+              itemsOrganized: totalItemsOrganized,
+              recentActions: combinedSummaryActions.slice(-4),
+              currentDailySpendUsd: ledger.effectiveSpendUsd,
+              targetFloorUsd: this.config.dailyTargetFloorUsd,
+            }),
+          });
+
+          const passUsage: UsageIncrement = {
+            functionExecutions: 0,
+            aiPromptTokens: dossier.usage.promptTokens,
+            aiCachedPromptTokens: dossier.usage.cachedPromptTokens,
+            aiCompletionTokens: dossier.usage.completionTokens,
+            storageWriteOps: 0,
+          };
+
+          const passCostUsd = calculateUsageCostUsd(passUsage, this.config.pricing);
+          const controlsCount = dossier.controls.length;
+          totalControlsGenerated += controlsCount;
+          totalItemsOrganized += controlsCount;
+          lastDossierJson = JSON.stringify(dossier, null, 2);
+
+          ledger = applyExecutionToLedger(ledger, {
+            usage: passUsage,
+            itemsScanned: controlsCount,
+            itemsOrganized: controlsCount,
+            bytesProcessed: Buffer.byteLength(lastDossierJson, 'utf8'),
+            summaryActions: [],
+            pricing: this.config.pricing,
+            nowIsoUtc: new Date().toISOString(),
+          });
+
+          accumulatedUsage = {
+            ...accumulatedUsage,
+            aiPromptTokens:
+              (accumulatedUsage.aiPromptTokens ?? 0) + dossier.usage.promptTokens,
+            aiCachedPromptTokens:
+              (accumulatedUsage.aiCachedPromptTokens ?? 0) +
+              dossier.usage.cachedPromptTokens,
+            aiCompletionTokens:
+              (accumulatedUsage.aiCompletionTokens ?? 0) +
+              dossier.usage.completionTokens,
+          };
+
+          wfState.totalLifetimeItemsOrganized += controlsCount;
+          wfState.totalLifetimeSpendUsd = Number(
+            (wfState.totalLifetimeSpendUsd + passCostUsd).toFixed(6),
+          );
+          campaign.cumulativeWorkerSpendUsd = Number(
+            (campaign.cumulativeWorkerSpendUsd + passCostUsd).toFixed(6),
+          );
+          campaign.cumulativeTotalSpendUsd = Number(
+            (
+              campaign.cumulativeWorkerSpendUsd +
+              campaign.cumulativeControlPlaneSpendUsd
+            ).toFixed(6),
+          );
+
+          // Persist after every pass so real-time meter is crash-proof
+          await this.stateStore.saveDailyLedger(ledger);
+          await this.stateStore.saveWorkflowState(wfState);
+          await this.stateStore.saveCampaignState(campaign);
+        }
+
+        if (pacingPasses > 0) {
+          if (this.storage && lastDossierJson.length > 0) {
+            const container = this.config.targetContainers[0] ?? 'exports';
+            const dossierPath = `azurereupper-manifests/dossiers/${dateUtc}/${workflowId}-latest.json`;
+            await this.storage.writeBufferBlob(
+              container,
+              dossierPath,
+              Buffer.from(lastDossierJson, 'utf8'),
+              'application/json',
+              {
+                workflow: workflowId,
+                passes: String(pacingPasses),
+                controls: String(totalControlsGenerated),
+              },
+            );
+          }
+          const pacingLine = `Synthesized ${pacingPasses} AI governance dossiers (${totalControlsGenerated} controls); daily spend now $${ledger.effectiveSpendUsd.toFixed(4)} / [$${this.config.dailyTargetFloorUsd.toFixed(2)}-$${this.config.dailyHardLimitUsd.toFixed(2)}].`;
+          combinedSummaryActions.push(pacingLine);
+          ledger.recentActions = [...ledger.recentActions, pacingLine].slice(-12);
+          await this.stateStore.saveDailyLedger(ledger);
+        }
+      }
+
       const postCheck = evaluateDailyBudgetThresholds(
         ledger,
         this.config.dailySoftLimitUsd,
         this.config.dailyHardLimitUsd,
+        this.config.dailyTargetFloorUsd,
       );
       if (postCheck.shouldStop) {
         await this.tripDailyCircuitBreaker(
           wfState,
           ledger,
-          postCheck.reason ?? 'Daily budget cap reached post-execution',
-          nowIso,
+          postCheck.reason ?? 'Daily [$1.03, $1.10] target reached',
+          new Date().toISOString(),
         );
       }
 
@@ -378,7 +523,7 @@ export class CampaignOrchestrator {
         await this.tripGlobalKillSwitch(
           campaign,
           dateUtc,
-          nowIso,
+          new Date().toISOString(),
           `Global campaign spend ($${campaign.cumulativeTotalSpendUsd.toFixed(2)}) reached cap ($${this.config.globalCampaignCapUsd.toFixed(2)})`,
         );
       }
@@ -387,11 +532,11 @@ export class CampaignOrchestrator {
         workflowId,
         dateUtc,
         skippedDueToBudget: false,
-        itemsScanned: output.itemsScanned,
-        itemsOrganized: output.itemsOrganized,
-        bytesProcessed: output.bytesProcessed,
-        summaryActions: output.summaryActions,
-        usage: output.usage,
+        itemsScanned: totalItemsScanned,
+        itemsOrganized: totalItemsOrganized,
+        bytesProcessed: totalBytesProcessed,
+        summaryActions: combinedSummaryActions,
+        usage: accumulatedUsage,
         postRunLedger: ledger,
       };
     } catch (err) {
@@ -405,7 +550,6 @@ export class CampaignOrchestrator {
 
   /**
    * 15-minute Cost Management actual-spend reconciliation & individual Function App shutdown engine.
-   * Retains stopped states safely if Azure Cost Management API is throttled or delayed.
    */
   public async enforceBudgets(nowUtc = new Date()): Promise<EnforcementSummary> {
     await this.rearmForNewUtcDay(nowUtc);
@@ -433,7 +577,6 @@ export class CampaignOrchestrator {
         );
         costApiAvailable = true;
       } catch {
-        // State retention policy: never restart stopped services when Cost Management is unreachable
         costApiAvailable = false;
       }
     }
@@ -451,7 +594,6 @@ export class CampaignOrchestrator {
       }
       const actualCtrlLifetime = lifetimeRgCosts.get(ctrlRgLower) ?? 0;
 
-      // Reconcile upward with actual Azure Cost Management numbers while preserving higher real-time meters if Cost API lags
       campaign.cumulativeWorkerSpendUsd = Number(
         Math.max(campaign.cumulativeWorkerSpendUsd, actualWorkerLifetimeSum).toFixed(6),
       );
@@ -472,7 +614,6 @@ export class CampaignOrchestrator {
     const workflowsActive: WorkflowId[] = [];
     const ledgerSnapshot: WorkflowDailyLedger[] = [];
 
-    // Global <$500 ($450 default) cap check first
     if (
       !campaign.haltedByGlobalCap &&
       campaign.cumulativeTotalSpendUsd >= this.config.globalCampaignCapUsd
@@ -520,13 +661,14 @@ export class CampaignOrchestrator {
         ledger,
         this.config.dailySoftLimitUsd,
         this.config.dailyHardLimitUsd,
+        this.config.dailyTargetFloorUsd,
       );
 
       if (evaluation.shouldStop) {
         await this.tripDailyCircuitBreaker(
           wfState,
           ledger,
-          evaluation.reason ?? 'Exceeded daily $1.00 workflow threshold',
+          evaluation.reason ?? 'Reached daily workflow target/cap',
           nowIso,
         );
         workflowsStoppedNow.push(def.id);
@@ -583,6 +725,7 @@ export class CampaignOrchestrator {
       cumulativeTotalSpendUsd: campaign.cumulativeTotalSpendUsd,
       projected60DaySpendUsd,
       globalCapUsd: campaign.globalCapUsd,
+      dailyTargetFloorUsd: campaign.dailyTargetFloorUsd,
       dailyHardLimitUsd: campaign.dailyHardLimitUsd,
       controlPlaneDailySpendUsd: enforcement.controlPlaneDailySpendUsd,
       totalDailySpendUsd,
@@ -609,7 +752,7 @@ export class CampaignOrchestrator {
     ledger.budgetTripReason = reason;
     ledger.recentActions = [
       ...ledger.recentActions,
-      `SHUTDOWN [$1/day Guard]: ${reason}`,
+      `SHUTDOWN [Daily Band Guard]: ${reason}`,
     ].slice(-12);
 
     await this.stateStore.saveWorkflowState(wfState);

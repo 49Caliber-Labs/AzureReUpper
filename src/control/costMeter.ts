@@ -19,7 +19,12 @@ export function calculateUsageCostUsd(
   const reads = usage.storageReadOps ?? 0;
   const writes = usage.storageWriteOps ?? 0;
   const bytes = usage.storageBytesProcessed ?? 0;
-  const promptTokens = usage.aiPromptTokens ?? 0;
+  const totalPromptTokens = usage.aiPromptTokens ?? 0;
+  const cachedPromptTokens = Math.min(
+    totalPromptTokens,
+    usage.aiCachedPromptTokens ?? 0,
+  );
+  const uncachedPromptTokens = Math.max(0, totalPromptTokens - cachedPromptTokens);
   const completionTokens = usage.aiCompletionTokens ?? 0;
 
   const execCost = execs * pricing.functionExecFlatUsd;
@@ -27,7 +32,9 @@ export function calculateUsageCostUsd(
   const writeCost = (writes / 10_000) * pricing.storageWritePer10kOpsUsd;
   const gbProcessed = bytes / (1024 * 1024 * 1024);
   const dataCost = gbProcessed * pricing.bandwidthOrArchivePerGbUsd;
-  const aiPromptCost = (promptTokens / 1_000) * pricing.aiPromptPer1kTokensUsd;
+  const aiPromptCost =
+    (uncachedPromptTokens / 1_000) * pricing.aiPromptPer1kTokensUsd +
+    (cachedPromptTokens / 1_000) * pricing.aiCachedPromptPer1kTokensUsd;
   const aiCompletionCost = (completionTokens / 1_000) * pricing.aiCompletionPer1kTokensUsd;
 
   const total =
@@ -48,6 +55,7 @@ export function createEmptyDailyLedger(
     itemsOrganized: 0,
     bytesReclaimedOrArchived: 0,
     aiPromptTokens: 0,
+    aiCachedPromptTokens: 0,
     aiCompletionTokens: 0,
     storageReadOps: 0,
     storageWriteOps: 0,
@@ -81,11 +89,13 @@ export function applyExecutionToLedger(
 
   return {
     ...ledger,
-    runsCount: ledger.runsCount + (params.usage.functionExecutions ?? 1),
+    runsCount: ledger.runsCount + (params.usage.functionExecutions ?? 0),
     itemsScanned: ledger.itemsScanned + params.itemsScanned,
     itemsOrganized: ledger.itemsOrganized + params.itemsOrganized,
     bytesReclaimedOrArchived: ledger.bytesReclaimedOrArchived + params.bytesProcessed,
     aiPromptTokens: ledger.aiPromptTokens + (params.usage.aiPromptTokens ?? 0),
+    aiCachedPromptTokens:
+      (ledger.aiCachedPromptTokens ?? 0) + (params.usage.aiCachedPromptTokens ?? 0),
     aiCompletionTokens: ledger.aiCompletionTokens + (params.usage.aiCompletionTokens ?? 0),
     storageReadOps: ledger.storageReadOps + (params.usage.storageReadOps ?? 0),
     storageWriteOps: ledger.storageWriteOps + (params.usage.storageWriteOps ?? 0),
@@ -104,6 +114,7 @@ export function evaluateDailyBudgetThresholds(
   ledger: WorkflowDailyLedger,
   dailySoftLimitUsd: number,
   dailyHardLimitUsd: number,
+  dailyTargetFloorUsd = 0,
 ): BudgetThresholdEvaluation {
   const effectiveSpendUsd = Number(
     Math.max(ledger.estimatedSpendUsd, ledger.actualReportedSpendUsd).toFixed(6),
@@ -129,7 +140,15 @@ export function evaluateDailyBudgetThresholds(
     return {
       shouldStop: true,
       effectiveSpendUsd,
-      reason: `Real-time metered spend ($${ledger.estimatedSpendUsd.toFixed(4)}) reached soft safety ceiling ($${dailySoftLimitUsd.toFixed(2)}) to prevent billing lag overshoot beyond $${dailyHardLimitUsd.toFixed(2)}`,
+      reason: `Real-time metered spend ($${ledger.estimatedSpendUsd.toFixed(4)}) reached soft ceiling ($${dailySoftLimitUsd.toFixed(2)}) beneath $${dailyHardLimitUsd.toFixed(2)} cap`,
+    };
+  }
+
+  if (dailyTargetFloorUsd > 0 && effectiveSpendUsd >= dailyTargetFloorUsd) {
+    return {
+      shouldStop: true,
+      effectiveSpendUsd,
+      reason: `Daily [$${dailyTargetFloorUsd.toFixed(2)}, $${dailyHardLimitUsd.toFixed(2)}] usage target achieved ($${effectiveSpendUsd.toFixed(4)}); suspending workflow until 00:05 UTC`,
     };
   }
 
