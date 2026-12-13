@@ -53,9 +53,9 @@ jobs:
           body: |
             ## AzureReUpper ${{ env.TARGET_TAG }} — Open-Source Release (49Caliber Labs)
 
-            Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with isolated per-workflow `$1.00/day` circuit breakers and `<$500` (`$450.00`) global campaign ceiling.
+            Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator across 7 isolated Resource Groups with dedicated per-RG AI Foundry meters, active `[$1.03, $1.10]/day` FinOps pacing & circuit breakers, and `<$500` (`$480.00`) global campaign ceiling.
 
             ### Included Artifacts
-            - **`azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip`**: Pre-built Node.js 20+ Azure Functions deployment archive for Control Plane (`func-*-ctrl`) and all 7 isolated Worker Function Apps (`func-*-wf01` .. `wf07`).
-            - **`infra/main.bicep`**: Subscription-scoped Bicep Infrastructure-as-Code provisioning 8 isolated Resource Groups, Managed Identities, Azure AI Foundry (`gpt-4o-mini`), and least-privilege RBAC.
+            - **`azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip`**: Pre-built Node.js 22 Azure Functions deployment archive for Control Plane (`func-*-ctrl`) and all 7 isolated Worker Function Apps (`func-*-wf01` .. `wf07`).
+            - **`infra/main.bicep`**: Subscription-scoped Bicep Infrastructure-as-Code provisioning 8 isolated Resource Groups (`FC1` Flex Consumption), Managed Identities, 7 dedicated Azure AI Foundry deployments, Azure Communication Services Email, and least-privilege RBAC.
             - **`storefront/product.json`**: Official 49Caliber Storefront catalog manifest.
