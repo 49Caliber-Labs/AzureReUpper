@@ -181,6 +181,7 @@ var baseAppSettings = [
   { name: 'AZURE_SUBSCRIPTION_ID', value: subscriptionId }
   { name: 'AZURE_TENANT_ID', value: tenantId }
   { name: 'AZURE_LOCATION', value: location }
+  { name: 'AZUREREUPPER_STORAGE_CONNECTION_STRING', value: storageConnString }
   { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorage.name }
   { name: 'AZURE_OPENAI_ENDPOINT', value: openAiAccount.properties.endpoint }
   { name: 'AZURE_OPENAI_DEPLOYMENT', value: aiModelDeployment.name }

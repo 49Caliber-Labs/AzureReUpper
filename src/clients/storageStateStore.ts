@@ -21,22 +21,32 @@ export interface StateStore {
   getDailyLedger(dateUtc: string, workflowId: WorkflowId): Promise<WorkflowDailyLedger | null>;
   saveDailyLedger(ledger: WorkflowDailyLedger): Promise<void>;
   listDailyLedgersForDate(dateUtc: string): Promise<WorkflowDailyLedger[]>;
+  listAllDailyLedgers(): Promise<WorkflowDailyLedger[]>;
   saveDailyReportArtifact(report: DailyStatusReport, markdown: string): Promise<string>;
 }
 
 const TABLE_LEDGER = 'AzureReUpperDailyLedger';
 const TABLE_STATE = 'AzureReUpperControlState';
 
-function isRestNotFound(err: unknown): boolean {
+function getRestStatusCode(err: unknown): number | undefined {
   if (typeof err === 'object' && err !== null && 'statusCode' in err) {
-    return (err as { statusCode?: number }).statusCode === 404;
+    return (err as { statusCode?: number }).statusCode;
   }
-  return false;
+  return undefined;
+}
+
+function isRestNotFound(err: unknown): boolean {
+  return getRestStatusCode(err) === 404;
+}
+
+function isRestConflict(err: unknown): boolean {
+  return getRestStatusCode(err) === 409;
 }
 
 export class AzureTableStateStore implements StateStore {
   private readonly ledgerTable: TableClient;
   private readonly stateTable: TableClient;
+  private initialized = false;
   private readonly reportSaver?: (
     report: DailyStatusReport,
     markdown: string,
@@ -68,8 +78,18 @@ export class AzureTableStateStore implements StateStore {
   }
 
   public async initialize(): Promise<void> {
-    await this.ledgerTable.createTable();
-    await this.stateTable.createTable();
+    if (this.initialized) return;
+    try {
+      await this.ledgerTable.createTable();
+    } catch (err) {
+      if (!isRestConflict(err)) throw err;
+    }
+    try {
+      await this.stateTable.createTable();
+    } catch (err) {
+      if (!isRestConflict(err)) throw err;
+    }
+    this.initialized = true;
   }
 
   public async getCampaignState(): Promise<CampaignState | null> {
@@ -172,6 +192,17 @@ export class AzureTableStateStore implements StateStore {
     return results;
   }
 
+  public async listAllDailyLedgers(): Promise<WorkflowDailyLedger[]> {
+    const results: WorkflowDailyLedger[] = [];
+    const iter = this.ledgerTable.listEntities<{ payloadJson: string }>();
+    for await (const entity of iter) {
+      if (entity.payloadJson) {
+        results.push(JSON.parse(entity.payloadJson) as WorkflowDailyLedger);
+      }
+    }
+    return results;
+  }
+
   public async saveDailyReportArtifact(
     report: DailyStatusReport,
     markdown: string,
@@ -196,10 +227,6 @@ interface LocalLedgerDiskShape {
   ledgers: Record<string, WorkflowDailyLedger>;
 }
 
-/**
- * Durable local JSON-file state store explicitly selected via --local-ledger or AZUREREUPPER_LOCAL_STATE_DIR
- * for local CLI execution, dashboard previews, and deterministic automated tests.
- */
 export class FileBackedStateStore implements StateStore {
   private readonly rootDir: string;
   private readonly dbFile: string;
@@ -280,6 +307,10 @@ export class FileBackedStateStore implements StateStore {
     return Object.entries(db.ledgers)
       .filter(([k]) => k.startsWith(prefix))
       .map(([, v]) => v);
+  }
+
+  public async listAllDailyLedgers(): Promise<WorkflowDailyLedger[]> {
+    return Object.values(this.readDb().ledgers);
   }
 
   public async saveDailyReportArtifact(

@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # ============================================================================
-# AzureReUpper v1.1.1 — Operator Console (Cloud Shell / Bash)
+# AzureReUpper v1.2.0 — Operator Console (Cloud Shell / Bash)
 # Usage:
+#   bash infra/ops.sh hud         # Print 1-click Live Control Deck & Floating HUD URL
 #   bash infra/ops.sh status      # Live state of all 8 Function Apps + 60-day spend ledger
 #   bash infra/ops.sh off         # Pause all 7 worker apps (add --all to stop controller too)
 #   bash infra/ops.sh on          # Start controller + all 7 worker apps
@@ -49,6 +50,19 @@ get_ctrl_endpoint() {
 }
 
 case "${CMD}" in
+  hud)
+    IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
+    echo ""
+    echo "============================================================================"
+    echo "  AzureReUpper Live Tactical FinOps Control Deck & Floating HUD"
+    echo "============================================================================"
+    echo "${BASE_URL}/api/hud#key=${KEY}"
+    echo "============================================================================"
+    echo "Paste this URL once into Launch-AzureReUpper-HUD.cmd on Windows (or click it"
+    echo "directly) — you never need to open Cloud Shell again to control runners!"
+    echo ""
+    ;;
+
   status)
     echo "==> Azure Compute Host States:"
     for s in ctrl "${WORKERS[@]}"; do
@@ -74,11 +88,12 @@ case "${CMD}" in
 
     python3 - "${RAW_JSON}" <<'PY'
 import json, sys
-r = json.loads(sys.argv[1])
+payload = json.loads(sys.argv[1])
+r = payload.get("report") if isinstance(payload, dict) and "report" in payload else payload
 print(f"    Campaign Day       : Day {r.get('campaignDay')} of {r.get('targetCampaignDays')} (Streak: {r.get('activeStreakDays')}d)")
 print(f"    Daily Target Band  : ${r.get('dailyTargetFloorUsd', 1.03):.2f} Floor — ${r.get('dailyHardLimitUsd', 1.10):.2f} Hard Cap / workflow")
-print(f"    Today Total Spend  : ${r.get('totalDailySpendUsd', 0):.4f} USD")
-print(f"    Cumulative Spend   : ${r.get('cumulativeTotalSpendUsd', 0):.4f} / ${r.get('globalCapUsd', 480):.2f} USD (Projected 60d: ${r.get('projected60DaySpendUsd', 0):.2f})")
+print(f"    Today UTC Spend    : ${r.get('totalDailySpendUsd', 0):.4f} USD ({r.get('reportDateUtc')})")
+print(f"    60d Compiled Total : ${r.get('cumulativeTotalSpendUsd', 0):.4f} / ${r.get('globalCapUsd', 480):.2f} USD (Projected 60d: ${r.get('projected60DaySpendUsd', 0):.2f})")
 print("")
 print(f"    {'WORKFLOW':<32} {'STATUS':<22} {'RUNS':>5} {'ORG':>7} {'EST USD':>10} {'ACT USD':>10} {'EFFECTIVE':>10}")
 print("    " + "-" * 102)
@@ -141,7 +156,7 @@ PY
     ;;
 
   *)
-    echo "Usage: bash infra/ops.sh {status|on|off [--all]|kickstart|enforce|report}" >&2
+    echo "Usage: bash infra/ops.sh {hud|status|on|off [--all]|kickstart|enforce|report}" >&2
     exit 1
     ;;
 esac

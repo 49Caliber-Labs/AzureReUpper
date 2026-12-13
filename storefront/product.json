@@ -1,8 +1,8 @@
 {
   "slug": "azurereupper",
   "name": "AzureReUpper",
-  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with per-workflow $1.03-$1.10/day pacing & circuit breakers.",
-  "version": "1.1.1",
+  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with free-floating Tactical FinOps HUD & per-workflow $1.03-$1.10/day controls.",
+  "version": "1.2.0",
   "category": "Cloud FinOps & Autonomous Infrastructure",
   "license": "MIT",
   "pricingTier": "Open Source (Free)",

@@ -12,7 +12,7 @@ PREFERRED_LOCATION="eastus2"
 EMAIL_TO=""
 WEBHOOK_URL=""
 START_DATE="$(date -u +%Y-%m-%d)"
-RELEASE_TAG="v1.1.1"
+RELEASE_TAG="v1.2.0"
 DAILY_FLOOR_USD="1.03"
 DAILY_SOFT_USD="1.06"
 DAILY_HARD_USD="1.10"
@@ -409,6 +409,7 @@ done
 echo ""
 echo "==> Launching immediate Day 1 kickstart ticks across all 7 workflows..."
 bash ./infra/ops.sh kickstart || true
+bash ./infra/ops.sh hud || true
 
 echo ""
 echo "============================================================================"

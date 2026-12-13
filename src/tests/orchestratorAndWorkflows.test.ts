@@ -568,9 +568,106 @@ test('Multi-channel DailyReportDispatcher formats Discord webhook + persists rep
         report: { workflows: unknown[] };
       };
       assert.equal(body.report.workflows.length, 7);
+
+      const hudRes = await fetch(`http://127.0.0.1:${addr.port}/api/hud`);
+      assert.equal(hudRes.status, 200);
+      const hudHtml = await hudRes.text();
+      assert.ok(hudHtml.includes('Tactical FinOps Control Deck'));
+
+      const policyRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/control/workflow/wf02/policy`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customDailyFloorUsd: 1.35,
+            customDailyCapUsd: 1.45,
+            intensityProfile: 'turbo',
+          }),
+        },
+      );
+      assert.equal(policyRes.status, 200);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-day compiled spend persists permanently across UTC midnight rollover and respects manual workflow pause', async () => {
+  const tmpDir = makeTempStateDir();
+  try {
+    const config = loadConfig({
+      AZUREREUPPER_RESOURCE_PREFIX: 'reup',
+      AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '1.03',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+      AZUREREUPPER_DRY_RUN: 'false',
+    });
+
+    const stateStore = new FileBackedStateStore(tmpDir);
+    const storage = new InMemoryBlobWorkspace();
+    const arm = new FakeArmControl();
+    const ai = new DeterministicAiClient();
+    const orchestrator = new CampaignOrchestrator({
+      config,
+      stateStore,
+      arm,
+      storage,
+      ai,
+    });
+
+    // Day 1: Run wf01 (~$1.04) and manually pause wf04
+    const day1Run = await orchestrator.runWorkflow(
+      'wf01-blob-tier-organizer',
+      new Date('2026-12-12T22:00:00Z'),
+    );
+    const day1Spend = day1Run.postRunLedger.effectiveSpendUsd;
+    assert.ok(day1Spend >= 1.03);
+
+    await orchestrator.setWorkflowPower(
+      'wf04-orphan-resource-janitor',
+      'pause',
+      new Date('2026-12-12T22:05:00Z'),
+    );
+
+    // Day 2 (00:10 UTC rollover): Today's spend starts at $0, while cumulativeTotalSpendUsd preserves Day 1!
+    const day2MorningReport = await orchestrator.buildDailyStatusReport(
+      new Date('2026-12-13T00:10:00Z'),
+    );
+    assert.equal(day2MorningReport.totalDailySpendUsd, 0);
+    assert.equal(
+      Number(day2MorningReport.cumulativeTotalSpendUsd.toFixed(4)),
+      Number(day1Spend.toFixed(4)),
+    );
+
+    // Verify wf04 stayed PAUSED_MANUAL across Dawn Re-Arm while wf01 re-armed to ACTIVE
+    const wf04Day2 = day2MorningReport.workflows.find(
+      (w) => w.workflowId === 'wf04-orphan-resource-janitor',
+    );
+    const wf01Day2 = day2MorningReport.workflows.find(
+      (w) => w.workflowId === 'wf01-blob-tier-organizer',
+    );
+    assert.equal(wf04Day2?.status, 'PAUSED_MANUAL');
+    assert.equal(wf01Day2?.status, 'ACTIVE');
+
+    // Run wf01 on Day 2 -> cumulativeTotalSpendUsd compiles Day 1 + Day 2!
+    const day2Run = await orchestrator.runWorkflow(
+      'wf01-blob-tier-organizer',
+      new Date('2026-12-13T02:00:00Z'),
+    );
+    const afterDay2Report = await orchestrator.buildDailyStatusReport(
+      new Date('2026-12-13T02:05:00Z'),
+    );
+    const expectedSum = Number(
+      (day1Spend + day2Run.postRunLedger.effectiveSpendUsd).toFixed(4),
+    );
+    assert.equal(
+      Number(afterDay2Report.cumulativeTotalSpendUsd.toFixed(4)),
+      expectedSum,
+    );
+    assert.equal(afterDay2Report.dailyHistory?.length, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

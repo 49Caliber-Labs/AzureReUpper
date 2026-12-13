@@ -10,6 +10,7 @@ param shortCode string
 param workflowId string
 param subscriptionId string
 param tenantId string
+param sharedStorageResourceGroup string
 param sharedStorageAccountName string
 param openAiModelName string
 param openAiModelVersion string
@@ -43,6 +44,11 @@ resource workerHostStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     supportsHttpsTrafficOnly: true
     accessTier: 'Hot'
   }
+}
+
+resource sharedStorageRef 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
+  name: sharedStorageAccountName
+  scope: resourceGroup(sharedStorageResourceGroup)
 }
 
 resource workerBlobServices 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
@@ -109,6 +115,7 @@ resource workerPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
 }
 
 var hostStorageConn = 'DefaultEndpointsProtocol=https;AccountName=${workerHostStorage.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${workerHostStorage.listKeys().keys[0].value}'
+var sharedStorageConn = 'DefaultEndpointsProtocol=https;AccountName=${sharedStorageRef.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${sharedStorageRef.listKeys().keys[0].value}'
 
 var baseWorkerSettings = [
   { name: 'AzureWebJobsStorage', value: hostStorageConn }
@@ -118,6 +125,7 @@ var baseWorkerSettings = [
   { name: 'AZURE_SUBSCRIPTION_ID', value: subscriptionId }
   { name: 'AZURE_TENANT_ID', value: tenantId }
   { name: 'AZURE_LOCATION', value: location }
+  { name: 'AZUREREUPPER_STORAGE_CONNECTION_STRING', value: sharedStorageConn }
   { name: 'AZUREREUPPER_STORAGE_ACCOUNT_NAME', value: sharedStorageAccountName }
   { name: 'AZURE_OPENAI_ENDPOINT', value: workerOpenAiAccount.properties.endpoint }
   { name: 'AZURE_OPENAI_DEPLOYMENT', value: workerAiDeployment.name }

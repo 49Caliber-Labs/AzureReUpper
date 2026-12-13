@@ -85,6 +85,13 @@ git clone https://github.com/49Caliber-Labs/AzureReUpper.git && cd AzureReUpper
 bash ./infra/deploy.sh jthreet@49caliber.com
 ```
 
+### Free-Floating Tactical FinOps Control Deck & Desktop HUD (`v1.2.0`)
+
+Double-click `Launch-AzureReUpper-HUD.cmd` on Windows (or open the live `/api/hud` URL printed at the end of `deploy.sh`) to launch the zero-terminal **Tactical FinOps Control Deck** (with 1-click **Compact Floating HUD** mode):
+- **Permanent Multi-Day Compiled Spend:** Compiles all historical `(dateUtc, workflowId)` rows directly from Azure Table Storage + Azure Cost Management—never resets when Cloud Shell closes or UTC midnight (`4:00 PM PST`) rolls over.
+- **Per-Workflow Selection & Power:** Toggle any of the 7 workflows in/out of the 60-day rotation, **Start**, **Pause**, **Rest Today**, or **Run Tick Now** with one click.
+- **Custom Daily Min/Max & Burn Rate:** Tune individual `Floor ($)`, `Max ($)`, and burn-rate profiles (`Eco`, `Balanced`, `High-Yield`, `Turbo`) based on each workflow's Azure AI billable yield.
+
 ### Live Cloud Shell Operator Console (`infra/ops.sh`)
 
 ```bash

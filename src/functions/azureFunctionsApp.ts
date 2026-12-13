@@ -1,14 +1,13 @@
 import { app, type HttpRequest, type HttpResponseInit, type InvocationContext, type Timer } from '@azure/functions';
+import { renderControlDeckHtml } from '../dashboard/uiTemplate.js';
+import { renderDailyReportMarkdown } from '../reporting/dailyReporter.js';
 import { createRuntimeBundle } from '../runtime/bootstrap.js';
-import { WORKFLOW_REGISTRY } from '../types/domain.js';
+import {
+  WORKFLOW_REGISTRY,
+  type WorkflowIntensityProfile,
+} from '../types/domain.js';
 import { resolveWorkflowHandler } from '../workflows/index.js';
 
-/**
- * Registers Azure Functions v4 triggers dynamically based on AZUREREUPPER_ROLE:
- * - "controller": Registers 15m Budget Enforcer, 00:05 UTC Dawn Re-Arm, 23:50 UTC Daily Reporter, and Control HTTP API.
- * - "worker": Registers ONLY the single assigned workflow's timer trigger + manual tick/health endpoints,
- *   allowing the Controller to stop an individual worker Function App once it clears [$1.03, $1.10]/day.
- */
 export function registerAzureFunctionsHost(): void {
   const role = (process.env['AZUREREUPPER_ROLE'] ?? 'controller').toLowerCase();
 
@@ -101,29 +100,156 @@ export function registerAzureFunctionsHost(): void {
     },
   });
 
+  // Static HTML Shell for the Tactical FinOps Control Deck & Compact Floating HUD
+  // (All data & mutation routes below require the Function Master Key via x-functions-key)
+  app.http('controller-hud-ui', {
+    methods: ['GET'],
+    authLevel: 'anonymous',
+    route: 'hud',
+    handler: async (): Promise<HttpResponseInit> => ({
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+      body: renderControlDeckHtml(),
+    }),
+  });
+
+  // Authenticated Control Plane API (/api/control/*)
   app.http('controller-status-api', {
     methods: ['GET', 'POST'],
     authLevel: 'function',
-    route: 'control/{action?}',
+    route: 'control/{action?}/{target?}/{subaction?}',
     handler: async (req: HttpRequest): Promise<HttpResponseInit> => {
-      const bundle = createRuntimeBundle();
-      const action = (req.params['action'] ?? 'status').toLowerCase();
+      try {
+        const bundle = createRuntimeBundle();
+        const action = (req.params['action'] ?? 'status').toLowerCase();
+        const target = req.params['target'] ?? '';
+        const subaction = (req.params['subaction'] ?? '').toLowerCase();
 
-      if (req.method === 'POST' && action === 'enforce') {
-        const summary = await bundle.orchestrator.enforceBudgets();
-        return { status: 200, jsonBody: summary };
-      }
-      if (req.method === 'POST' && action === 'rearm') {
-        const rearm = await bundle.orchestrator.rearmForNewUtcDay();
-        return { status: 200, jsonBody: rearm };
-      }
-      if (req.method === 'POST' && action === 'report') {
+        if (req.method === 'GET' && action === 'status') {
+          const report = await bundle.orchestrator.buildDailyStatusReport();
+          const markdown = renderDailyReportMarkdown(report);
+          return {
+            status: 200,
+            jsonBody: {
+              storageMode: bundle.storageMode,
+              registry: WORKFLOW_REGISTRY,
+              report,
+              markdown,
+            },
+          };
+        }
+
+        if (req.method === 'POST' && action === 'enforce') {
+          const summary = await bundle.orchestrator.enforceBudgets();
+          return { status: 200, jsonBody: summary };
+        }
+
+        if (req.method === 'POST' && action === 'rearm') {
+          const rearm = await bundle.orchestrator.rearmForNewUtcDay();
+          return { status: 200, jsonBody: rearm };
+        }
+
+        if (req.method === 'POST' && action === 'report') {
+          const report = await bundle.orchestrator.buildDailyStatusReport();
+          const outcome = await bundle.reporter.dispatch(report);
+          return { status: 200, jsonBody: { report, outcome } };
+        }
+
+        if (req.method === 'POST' && action === 'power-all') {
+          const body = ((await req.json().catch(() => ({}))) ?? {}) as Record<
+            string,
+            unknown
+          >;
+          const mode =
+            body['mode'] === 'pause_all' ? 'pause_all' : 'start_selected';
+          const states = await bundle.orchestrator.setAllWorkflowsPower(mode);
+          return { status: 200, jsonBody: { ok: true, mode, states } };
+        }
+
+        if (req.method === 'POST' && action === 'boost-all') {
+          const states = await bundle.stateStore.listWorkflowStates();
+          const activeIds = WORKFLOW_REGISTRY.map((w) => w.id).filter((id) => {
+            const st = states.find((s) => s.workflowId === id);
+            return !st || (st.enabled !== false && st.status === 'ACTIVE');
+          });
+          await Promise.all(
+            activeIds.map((id) => bundle.orchestrator.triggerWorkflowTick(id)),
+          );
+          return {
+            status: 200,
+            jsonBody: { ok: true, triggeredCount: activeIds.length, activeIds },
+          };
+        }
+
+        if (req.method === 'POST' && action === 'workflow' && target) {
+          const wfHandler = resolveWorkflowHandler(decodeURIComponent(target));
+          const body = ((await req.json().catch(() => ({}))) ?? {}) as Record<
+            string,
+            unknown
+          >;
+
+          if (subaction === 'power') {
+            const actRaw = String(body['action'] ?? 'start');
+            const act =
+              actRaw === 'pause' || actRaw === 'stop_today' ? actRaw : 'start';
+            const updated = await bundle.orchestrator.setWorkflowPower(
+              wfHandler.workflowId,
+              act,
+            );
+            return { status: 200, jsonBody: updated };
+          }
+
+          if (subaction === 'policy') {
+            const updated = await bundle.orchestrator.updateWorkflowPolicy(
+              wfHandler.workflowId,
+              {
+                enabled:
+                  typeof body['enabled'] === 'boolean' ? body['enabled'] : undefined,
+                customDailyFloorUsd:
+                  typeof body['customDailyFloorUsd'] === 'number'
+                    ? body['customDailyFloorUsd']
+                    : undefined,
+                customDailyCapUsd:
+                  typeof body['customDailyCapUsd'] === 'number'
+                    ? body['customDailyCapUsd']
+                    : undefined,
+                intensityProfile:
+                  typeof body['intensityProfile'] === 'string'
+                    ? (body['intensityProfile'] as WorkflowIntensityProfile)
+                    : undefined,
+              },
+            );
+            return { status: 200, jsonBody: updated };
+          }
+
+          if (subaction === 'tick') {
+            const triggered = await bundle.orchestrator.triggerWorkflowTick(
+              wfHandler.workflowId,
+            );
+            return { status: 200, jsonBody: triggered };
+          }
+        }
+
         const report = await bundle.orchestrator.buildDailyStatusReport();
-        const outcome = await bundle.reporter.dispatch(report);
-        return { status: 200, jsonBody: { report, outcome } };
+        return {
+          status: 200,
+          jsonBody: {
+            storageMode: bundle.storageMode,
+            registry: WORKFLOW_REGISTRY,
+            report,
+          },
+        };
+      } catch (err) {
+        return {
+          status: 500,
+          jsonBody: {
+            error: err instanceof Error ? err.message : String(err),
+          },
+        };
       }
-      const report = await bundle.orchestrator.buildDailyStatusReport();
-      return { status: 200, jsonBody: report };
     },
   });
 }

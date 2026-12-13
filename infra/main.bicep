@@ -123,6 +123,7 @@ module workerApps './modules/worker-app.bicep' = [for (wf, idx) in workflows: {
     workflowId: wf.id
     subscriptionId: subscription().subscriptionId
     tenantId: subscription().tenantId
+    sharedStorageResourceGroup: ctrlRg.name
     sharedStorageAccountName: controlPlane.outputs.sharedStorageAccountName
     openAiModelName: openAiModelName
     openAiModelVersion: openAiModelVersion

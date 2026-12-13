@@ -46,6 +46,10 @@ export interface ArmControlClient {
   stopFunctionApp(resourceGroup: string, functionAppName: string): Promise<void>;
   startFunctionApp(resourceGroup: string, functionAppName: string): Promise<void>;
   getFunctionAppState(resourceGroup: string, functionAppName: string): Promise<string>;
+  triggerFunctionAppTickAsync?(
+    resourceGroup: string,
+    functionAppName: string,
+  ): Promise<{ dispatched: boolean; host: string }>;
   queryResourceGroupCostUsd(
     resourceGroup: string,
     fromIsoUtc: string,
@@ -188,6 +192,54 @@ export class AzureArmClient implements ArmControlClient {
       headers,
     });
     return res.data.properties?.state ?? 'Unknown';
+  }
+
+  public async triggerFunctionAppTickAsync(
+    resourceGroup: string,
+    functionAppName: string,
+  ): Promise<{ dispatched: boolean; host: string }> {
+    const headers = await this.authHeaders();
+    const siteUrl = `${ARM_BASE}/subscriptions/${encodeURIComponent(this.subscriptionId)}/resourceGroups/${encodeURIComponent(resourceGroup)}/providers/Microsoft.Web/sites/${encodeURIComponent(functionAppName)}?api-version=2023-12-01`;
+    const siteRes = await this.transport<{
+      properties?: { defaultHostName?: string; state?: string };
+    }>({
+      method: 'GET',
+      url: siteUrl,
+      headers,
+    });
+
+    const host = siteRes.data.properties?.defaultHostName ?? '';
+    const state = siteRes.data.properties?.state ?? 'Unknown';
+    if (!host) {
+      throw new Error(`Could not resolve defaultHostName for ${functionAppName}`);
+    }
+
+    if (state.toLowerCase() !== 'running') {
+      await this.startFunctionApp(resourceGroup, functionAppName);
+    }
+
+    const keysUrl = `${ARM_BASE}/subscriptions/${encodeURIComponent(this.subscriptionId)}/resourceGroups/${encodeURIComponent(resourceGroup)}/providers/Microsoft.Web/sites/${encodeURIComponent(functionAppName)}/host/default/listkeys?api-version=2023-12-01`;
+    const keysRes = await this.transport<{
+      masterKey?: string;
+      functionKeys?: Record<string, string>;
+    }>({
+      method: 'POST',
+      url: keysUrl,
+      headers,
+    });
+
+    const key =
+      keysRes.data.masterKey ?? keysRes.data.functionKeys?.['default'] ?? '';
+    const tickUrl = `https://${host}/api/tick?code=${encodeURIComponent(key)}`;
+
+    // Fire-and-forget dispatch: wait up to 1.8s so request is flushed onto wire while worker executes multi-pass batch
+    const dispatchPromise = fetch(tickUrl, { method: 'POST' }).catch(() => undefined);
+    await Promise.race([
+      dispatchPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 1800)),
+    ]);
+
+    return { dispatched: true, host };
   }
 
   public async queryResourceGroupCostUsd(

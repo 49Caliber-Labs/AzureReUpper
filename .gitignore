@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 .env.local
+.hud-connection.json
 local.settings.json
 *.log
 .azurereupper-local/

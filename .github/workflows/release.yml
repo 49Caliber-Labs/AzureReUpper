@@ -40,7 +40,7 @@ jobs:
       - name: Package Azure Functions Multi-Role Bundle
         run: |
           zip -r azurereupper-${TARGET_TAG}-functions-bundle.zip \
-            host.json package.json package-lock.json LICENSE README.md dist node_modules infra
+            host.json package.json package-lock.json LICENSE README.md Launch-AzureReUpper-HUD.ps1 Launch-AzureReUpper-HUD.cmd dist node_modules infra
 
       - name: Create GitHub Open-Source Release
         uses: softprops/action-gh-release@v2
