@@ -1,6 +1,6 @@
 {
   "name": "azurereupper",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with color-coded Win/Mac/Android/iOS FinOps Control Deck, high-contrast daily spend meters, and [$1.03, $1.10]/day circuit breakers.",
   "license": "MIT",
   "author": "49Caliber Labs",

@@ -2,7 +2,7 @@
   "slug": "azurereupper",
   "name": "AzureReUpper",
   "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with Win PC, macOS, Android & iOS Control Deck, color-coded status outlines, and high-contrast [$1.03, $1.10]/day controls.",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "category": "Cloud FinOps & Autonomous Infrastructure",
   "license": "MIT",
   "pricingTier": "Open Source (Free)",

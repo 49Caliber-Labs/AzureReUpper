@@ -745,7 +745,7 @@ export function renderControlDeckHtml(options?: RenderControlDeckOptions): strin
       <div>
         <h1 class="brand-title">
           <span>AZUREREUPPER</span>
-          <span class="brand-tag">v1.3.1 FINOPS DECK</span>
+          <span class="brand-tag">v1.3.2 IRONCLAD FINOPS</span>
           <span id="sys-power-pill" class="sys-pill">● SYSTEM ONLINE</span>
         </h1>
         <div class="brand-sub hide-compact">
@@ -1271,7 +1271,7 @@ export function renderControlDeckHtml(options?: RenderControlDeckOptions): strin
         };
       }
       let reason = '■ STOPPED';
-      if (w.status === 'STOPPED_DAILY_BUDGET') reason = '■ TARGET MET • RESTING';
+      if (w.status === 'STOPPED_DAILY_BUDGET') reason = '■ HALTED • TARGET MET';
       else if (w.status === 'PAUSED_MANUAL') reason = '■ STOPPED • PAUSED';
       else if (w.status === 'HALTED_GLOBAL_CAP') reason = '■ CAP HALTED';
       else if (w.status === 'COMPLETED_60_DAY_CAMPAIGN') reason = '■ 60D COMPLETE';
@@ -1389,12 +1389,14 @@ export function renderControlDeckHtml(options?: RenderControlDeckOptions): strin
         : 'Day 1 Active — Next Day Resets to $0.0000';
       document.getElementById('kpi-next-reset').textContent = 'Next Day Reset: ' + computeCountdownText();
 
-      // Secondary Campaign KPIs
+      const remainingBudget = Math.max(0, r.globalCapUsd - r.cumulativeTotalSpendUsd);
+      const remDays = Math.max(1, r.targetCampaignDays - r.campaignDay);
+      const safeDailyMax = remainingBudget / remDays;
       document.getElementById('kpi-cum').textContent = '$' + r.cumulativeTotalSpendUsd.toFixed(4);
       const cumPct = Math.min(100, (r.cumulativeTotalSpendUsd / r.globalCapUsd) * 100);
       document.getElementById('bar-cum').style.width = cumPct + '%';
       document.getElementById('kpi-cum-sub').textContent =
-        'Compiled across ' + Math.max(1, history.length) + ' recorded day(s) / $' + r.globalCapUsd.toFixed(2) + ' Cap';
+        'Remaining: $' + remainingBudget.toFixed(2) + ' over ' + remDays + 'd (Safe max $' + safeDailyMax.toFixed(2) + '/d)';
 
       const projEl = document.getElementById('kpi-proj');
       projEl.textContent = 'Projected 60d Total: $' + r.projected60DaySpendUsd.toFixed(2) +
@@ -1467,9 +1469,13 @@ export function renderControlDeckHtml(options?: RenderControlDeckOptions): strin
                 '<span class="daily-usd-band">Band: $' + floorUsd.toFixed(2) + '–$' + capUsd.toFixed(2) + '</span>' +
               '</div>' +
               '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:' + vs.barColor + ';"></div></div>' +
-              '<div class="spend-row" style="margin-top:7px;color:var(--muted);">' +
+              '<div class="spend-row hide-compact" style="margin-top:6px;color:var(--muted);font-size:10.5px;">' +
+                '<span>Metered: $' + (w.estimatedSpendUsd || 0).toFixed(4) + ' &bull; Azure Billed: $' + (w.actualReportedSpendUsd || 0).toFixed(4) + '</span>' +
+                '<span>Runs: ' + w.runsCount + ' / ' + Math.max(10, Math.ceil(capUsd * 12)) + ' fuse</span>' +
+              '</div>' +
+              '<div class="spend-row" style="margin-top:5px;color:var(--muted);">' +
                 '<span>Running Total: <strong style="color:var(--cyan);font-size:12.5px;">$' + lifetimeUsd.toFixed(4) + '</strong></span>' +
-                '<span class="hide-compact">Today: ' + w.runsCount + ' runs (' + lifetimeRuns + ' total)</span>' +
+                '<span class="hide-compact">All-Time Runs: ' + lifetimeRuns + '</span>' +
               '</div>' +
             '</div>' +
 

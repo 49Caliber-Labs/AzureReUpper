@@ -13,6 +13,13 @@ import type {
 
 export interface StateStore {
   initialize(): Promise<void>;
+  tryAcquireWorkflowLease(
+    workflowId: WorkflowId,
+    ownerId: string,
+    ttlMs: number,
+    nowMs?: number,
+  ): Promise<boolean>;
+  releaseWorkflowLease(workflowId: WorkflowId, ownerId: string): Promise<void>;
   getCampaignState(): Promise<CampaignState | null>;
   saveCampaignState(state: CampaignState): Promise<void>;
   getWorkflowState(workflowId: WorkflowId): Promise<WorkflowPersistentState | null>;
@@ -41,6 +48,10 @@ function isRestNotFound(err: unknown): boolean {
 
 function isRestConflict(err: unknown): boolean {
   return getRestStatusCode(err) === 409;
+}
+
+function isRestPreconditionFailed(err: unknown): boolean {
+  return getRestStatusCode(err) === 412;
 }
 
 export class AzureTableStateStore implements StateStore {
@@ -90,6 +101,88 @@ export class AzureTableStateStore implements StateStore {
       if (!isRestConflict(err)) throw err;
     }
     this.initialized = true;
+  }
+
+  public async tryAcquireWorkflowLease(
+    workflowId: WorkflowId,
+    ownerId: string,
+    ttlMs: number,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    await this.initialize();
+    const expiresAtMs = nowMs + ttlMs;
+    try {
+      const existing = await this.stateTable.getEntity<{
+        ownerId?: string;
+        expiresAtMs?: number;
+      }>('LEASE', workflowId);
+
+      if (
+        typeof existing.expiresAtMs === 'number' &&
+        existing.expiresAtMs > nowMs &&
+        existing.ownerId !== ownerId
+      ) {
+        return false;
+      }
+
+      await this.stateTable.updateEntity(
+        {
+          partitionKey: 'LEASE',
+          rowKey: workflowId,
+          ownerId,
+          expiresAtMs,
+        },
+        'Replace',
+        { etag: existing.etag },
+      );
+      return true;
+    } catch (err) {
+      if (isRestPreconditionFailed(err) || isRestConflict(err)) {
+        return false;
+      }
+      if (isRestNotFound(err)) {
+        try {
+          await this.stateTable.createEntity({
+            partitionKey: 'LEASE',
+            rowKey: workflowId,
+            ownerId,
+            expiresAtMs,
+          });
+          return true;
+        } catch (createErr) {
+          if (isRestConflict(createErr) || isRestPreconditionFailed(createErr)) {
+            return false;
+          }
+          throw createErr;
+        }
+      }
+      throw err;
+    }
+  }
+
+  public async releaseWorkflowLease(
+    workflowId: WorkflowId,
+    ownerId: string,
+  ): Promise<void> {
+    try {
+      const existing = await this.stateTable.getEntity<{
+        ownerId?: string;
+        expiresAtMs?: number;
+      }>('LEASE', workflowId);
+      if (existing.ownerId !== ownerId) return;
+      await this.stateTable.updateEntity(
+        {
+          partitionKey: 'LEASE',
+          rowKey: workflowId,
+          ownerId,
+          expiresAtMs: 0,
+        },
+        'Replace',
+        { etag: existing.etag },
+      );
+    } catch {
+      // Best-effort release; TTL automatically expires stale leases
+    }
   }
 
   public async getCampaignState(): Promise<CampaignState | null> {
@@ -225,6 +318,7 @@ interface LocalLedgerDiskShape {
   campaign: CampaignState | null;
   workflows: Record<string, WorkflowPersistentState>;
   ledgers: Record<string, WorkflowDailyLedger>;
+  leases?: Record<string, { ownerId: string; expiresAtMs: number }>;
 }
 
 export class FileBackedStateStore implements StateStore {
@@ -243,8 +337,38 @@ export class FileBackedStateStore implements StateStore {
         campaign: null,
         workflows: {},
         ledgers: {},
+        leases: {},
       };
       fs.writeFileSync(this.dbFile, JSON.stringify(initial, null, 2), 'utf8');
+    }
+  }
+
+  public async tryAcquireWorkflowLease(
+    workflowId: WorkflowId,
+    ownerId: string,
+    ttlMs: number,
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    await this.initialize();
+    const db = this.readDb();
+    db.leases = db.leases ?? {};
+    const cur = db.leases[workflowId];
+    if (cur && cur.expiresAtMs > nowMs && cur.ownerId !== ownerId) {
+      return false;
+    }
+    db.leases[workflowId] = { ownerId, expiresAtMs: nowMs + ttlMs };
+    this.writeDb(db);
+    return true;
+  }
+
+  public async releaseWorkflowLease(
+    workflowId: WorkflowId,
+    ownerId: string,
+  ): Promise<void> {
+    const db = this.readDb();
+    if (db.leases?.[workflowId]?.ownerId === ownerId) {
+      db.leases[workflowId] = { ownerId, expiresAtMs: 0 };
+      this.writeDb(db);
     }
   }
 

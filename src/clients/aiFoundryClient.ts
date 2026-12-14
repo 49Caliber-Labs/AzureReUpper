@@ -234,8 +234,8 @@ export class AzureAiFoundryClient implements AiInferenceClient {
     };
 
     if (reasoning) {
-      // Reasoning models (gpt-5*, o1/o3/o4) consume completion budget for internal reasoning tokens first
-      requestBody['max_completion_tokens'] = Math.max(maxTokens * 4, 4096);
+      // Tight cap (<= 4096) keeps reasoning + JSON output compact (~$0.015-$0.025/pass) with zero overshoot
+      requestBody['max_completion_tokens'] = Math.min(Math.max(maxTokens * 2, 2400), 4096);
     } else {
       requestBody['temperature'] = 0.2;
       requestBody['max_tokens'] = maxTokens;
@@ -332,14 +332,14 @@ export class AzureAiFoundryClient implements AiInferenceClient {
   }): Promise<GovernanceDossierResult> {
     const nonce = crypto.randomUUID();
     const { parsed, usage } = await this.chatJson(
-      `AuditBatch=${nonce} | Date=${params.dateUtc} | Pass=${params.passNumber}. You are a Principal Azure Cloud Governance, FinOps, and Storage Reliability Architect generating a production-grade operational audit dossier in strict JSON with keys: auditBatchId (string), executiveSummary (single concise paragraph), and controls (array of 8 distinct Azure control specifications, where every field—controlId, domain, riskVector, diagnosticCheck, reversibleRemediation, and verificationQuery—is a single plain string <=240 chars, never a nested array).`,
+      `AuditBatch=${nonce} | Date=${params.dateUtc} | Pass=${params.passNumber}. You are a Principal Azure Cloud Governance, FinOps, and Storage Reliability Architect generating a concise operational audit dossier in strict JSON with keys: auditBatchId (string), executiveSummary (single concise paragraph <=260 chars), and controls (array of 6 distinct Azure control specifications, where every field—controlId, domain, riskVector, diagnosticCheck, reversibleRemediation, and verificationQuery—is a single plain string <=180 chars, never a nested array).`,
       `Target Workflow Subsystem: ${params.workflowId} (${params.displayName})
 Audit Pass Index: ${params.passNumber} on ${params.dateUtc} (Batch ${nonce})
 Live Workspace & Telemetry Context:
-${params.telemetrySnapshot.slice(0, 2200)}
+${params.telemetrySnapshot.slice(0, 1800)}
 
-Generate 8 distinct, concrete, non-destructive Azure hygiene, lifecycle optimization, security hardening, and cost-efficiency controls tailored to ${params.displayName}, with concise KQL/CLI verification queries and reversible remediation strings.`,
-      2200,
+Generate 6 distinct, concrete, non-destructive Azure hygiene, lifecycle optimization, security hardening, and cost-efficiency controls tailored to ${params.displayName}, with concise KQL/CLI verification queries and reversible remediation strings.`,
+      1600,
       GovernanceDossierSchema,
       () => ({
         auditBatchId: nonce,

@@ -143,7 +143,7 @@ function launchDesktopHud(compact: boolean): void {
 
 function printHelp(): void {
   console.log(`
-AzureReUpper v1.3.1 — Autonomous 60-Day Multi-Workflow Azure FinOps & Hygiene Agent
+AzureReUpper v1.3.2 — Autonomous 60-Day Multi-Workflow Azure FinOps & Hygiene Agent
 ===================================================================================
 
 Commands:

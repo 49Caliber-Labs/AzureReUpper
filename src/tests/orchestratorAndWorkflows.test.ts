@@ -862,3 +862,71 @@ test('Worker role persists STOPPED_DAILY_BUDGET without throwing ARM 403 on self
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Atomic workflow lease blocks duplicate concurrent ticks and hard run-count fuse prevents runaway loops', async () => {
+  const tmpDir = makeTempStateDir();
+  try {
+    const config = loadConfig({
+      AZUREREUPPER_RESOURCE_PREFIX: 'reup',
+      AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '1.03',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+      AZUREREUPPER_DRY_RUN: 'false',
+    });
+
+    const stateStore = new FileBackedStateStore(tmpDir);
+    const storage = new InMemoryBlobWorkspace();
+    const arm = new FakeArmControl();
+    const slowAi = new DeterministicAiClient();
+    const origDossier = slowAi.synthesizeDeepGovernanceDossier.bind(slowAi);
+    slowAi.synthesizeDeepGovernanceDossier = async (params) => {
+      await new Promise<void>((r) => setTimeout(r, 25));
+      return origDossier(params);
+    };
+
+    const orchestrator = new CampaignOrchestrator({
+      config,
+      stateStore,
+      arm,
+      storage,
+      ai: slowAi,
+    });
+
+    // Fire 3 overlapping ticks simultaneously — only 1 may execute; 2 must immediately skip!
+    const now = new Date('2026-12-12T10:00:00Z');
+    const [r1, r2, r3] = await Promise.all([
+      orchestrator.runWorkflow('wf01-blob-tier-organizer', now),
+      orchestrator.runWorkflow('wf01-blob-tier-organizer', now),
+      orchestrator.runWorkflow('wf01-blob-tier-organizer', now),
+    ]);
+
+    const executed = [r1, r2, r3].filter((r) => !r.skippedDueToBudget);
+    const skipped = [r1, r2, r3].filter((r) => r.skippedDueToBudget);
+    assert.equal(executed.length, 1, 'Exactly 1 concurrent tick should acquire lease');
+    assert.equal(skipped.length, 2, 'Duplicate concurrent ticks must be blocked by lease');
+    assert.ok(
+      executed[0]!.postRunLedger.effectiveSpendUsd <= 1.1,
+      `Spend must stay <= $1.10 (got $${executed[0]!.postRunLedger.effectiveSpendUsd})`,
+    );
+
+    // Verify hard run-count fuse stops workflow even if token spend is $0
+    const wf02Ledger = (await stateStore.getDailyLedger(
+      '2026-12-12',
+      'wf02-ai-document-tagger',
+    ))!;
+    wf02Ledger.runsCount = 14;
+    wf02Ledger.estimatedSpendUsd = 0.1;
+    wf02Ledger.effectiveSpendUsd = 0.1;
+    await stateStore.saveDailyLedger(wf02Ledger);
+
+    const fuseResult = await orchestrator.runWorkflow(
+      'wf02-ai-document-tagger',
+      new Date('2026-12-12T11:00:00Z'),
+    );
+    assert.equal(fuseResult.skippedDueToBudget, true);
+    assert.equal(fuseResult.postRunLedger.status, 'STOPPED_DAILY_BUDGET');
+    assert.match(fuseResult.summaryActions[0] ?? '', /run-count fuse/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

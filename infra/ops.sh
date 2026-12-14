@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ============================================================================
-# AzureReUpper v1.3.1 — Operator Console (Cloud Shell / Bash)
+# AzureReUpper v1.3.2 — Operator Console (Cloud Shell / Bash)
 # Usage:
 #   bash infra/ops.sh hud         # Print 1-click Live Control Deck & Floating HUD URL
 #   bash infra/ops.sh status      # Live state of all 8 Function Apps + 60-day spend ledger
@@ -190,7 +190,7 @@ PY
       done
     done
     rm -f "${UPDATE_ZIP}"
-    echo "==> All 8 Azure Function Apps updated to v1.3.1!"
+    echo "==> All 8 Azure Function Apps updated to v1.3.2!"
     bash "${SCRIPT_DIR}/ops.sh" hud || true
     ;;
 

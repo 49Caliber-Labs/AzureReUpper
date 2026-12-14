@@ -85,9 +85,9 @@ export function registerAzureFunctionsHost(): void {
     return;
   }
 
-  // Controller Role Triggers
-  app.timer('controller-budget-enforcer-15m', {
-    schedule: '0 */15 * * * *',
+  // Controller Role Triggers (5-minute tight FinOps budget enforcer)
+  app.timer('controller-budget-enforcer-5m', {
+    schedule: '0 */5 * * * *',
     runOnStartup: false,
     handler: async (_timer: Timer, context: InvocationContext): Promise<void> => {
       const bundle = createRuntimeBundle();

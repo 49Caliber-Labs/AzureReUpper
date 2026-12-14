@@ -1,4 +1,4 @@
-# 49Caliber Official Storefront Listing — AzureReUpper v1.3.1
+# 49Caliber Official Storefront Listing — AzureReUpper v1.3.2
 
 > **Distribution Policy:** Publish **exclusively** to the Official 49Caliber Web Storefront Catalog (`officialStorefront: true`, `mainWebsiteLanding: false`, `googlePlay: false`).
 
@@ -6,7 +6,7 @@
 
 - **Product Name:** `AzureReUpper`
 - **Slug:** `azurereupper`
-- **Version:** `1.3.1`
+- **Version:** `1.3.2`
 - **Platforms:** Windows PC, macOS, Android, iOS, Azure Cloud Functions
 - **Category:** Cloud FinOps & Autonomous Infrastructure
 - **License / Price:** MIT Open Source (`$0.00` — Free Open-Source Release)

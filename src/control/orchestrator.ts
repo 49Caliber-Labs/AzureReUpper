@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { AiInferenceClient } from '../clients/aiFoundryClient.js';
 import type { ArmControlClient } from '../clients/azureArmClient.js';
 import type { StorageWorkspaceClient } from '../clients/blobWorkspaceClient.js';
@@ -733,304 +734,424 @@ export class CampaignOrchestrator {
     nowUtc = new Date(),
   ): Promise<WorkflowExecutionResult> {
     const tickWallStartMs = Date.now();
-    await this.rearmForNewUtcDay(nowUtc);
-    const campaign = await this.ensureInitialized(nowUtc);
-    const dateUtc = formatDateUtc(nowUtc);
-    const nowIso = nowUtc.toISOString();
+    const leaseOwnerId = crypto.randomUUID();
+    const leaseTtlMs = 270_000;
+    const acquiredLease = await this.stateStore.tryAcquireWorkflowLease(
+      workflowId,
+      leaseOwnerId,
+      leaseTtlMs,
+    );
 
-    const wfState = (await this.stateStore.getWorkflowState(workflowId))!;
-    const bounds = this.resolveWorkflowBounds(wfState);
-    let ledger =
-      (await this.stateStore.getDailyLedger(dateUtc, workflowId)) ??
-      createEmptyDailyLedger(workflowId, dateUtc);
-
-    if (
-      campaign.systemPaused ||
-      !bounds.enabled ||
-      campaign.haltedByGlobalCap ||
-      campaign.campaignCompleted ||
-      (wfState.status !== 'ACTIVE' && wfState.status !== 'ERROR') ||
-      (ledger.status !== 'ACTIVE' && ledger.status !== 'ERROR')
-    ) {
+    if (!acquiredLease) {
+      const dateUtcBusy = formatDateUtc(nowUtc);
+      const existingLedger =
+        (await this.stateStore.getDailyLedger(dateUtcBusy, workflowId)) ??
+        createEmptyDailyLedger(workflowId, dateUtcBusy);
       return {
         workflowId,
-        dateUtc,
+        dateUtc: dateUtcBusy,
         skippedDueToBudget: true,
         itemsScanned: 0,
         itemsOrganized: 0,
         bytesProcessed: 0,
         summaryActions: [
-          `Skipped execution: workflow status is ${wfState.status} (daily effective spend $${ledger.effectiveSpendUsd.toFixed(4)}).`,
+          'Skipped duplicate concurrent tick: another execution lease is already active for this workflow.',
         ],
         usage: {},
-        postRunLedger: ledger,
+        postRunLedger: existingLedger,
       };
     }
-
-    const preCheck = evaluateDailyBudgetThresholds(
-      ledger,
-      bounds.softUsd,
-      bounds.capUsd,
-      bounds.floorUsd,
-    );
-    if (preCheck.shouldStop) {
-      await this.tripDailyCircuitBreaker(
-        wfState,
-        ledger,
-        preCheck.reason ?? 'Daily budget target reached prior to execution',
-        nowIso,
-      );
-      return {
-        workflowId,
-        dateUtc,
-        skippedDueToBudget: true,
-        itemsScanned: 0,
-        itemsOrganized: 0,
-        bytesProcessed: 0,
-        summaryActions: [preCheck.reason ?? 'Stopped prior to run'],
-        usage: {},
-        postRunLedger: ledger,
-      };
-    }
-
-    const handler = resolveWorkflowHandler(workflowId);
-    const definition = WORKFLOW_REGISTRY.find((d) => d.id === workflowId)!;
 
     try {
-      const output = await handler.execute({
-        config: this.config,
-        dateUtc,
-        nowUtc,
-        dryRun: this.config.dryRun,
-        storage: this.storage,
-        arm: this.arm,
-        ai: this.ai,
-        startingLedger: ledger,
-        canAffordIncrement: (usageSoFar: UsageIncrement) => {
-          const delta = calculateUsageCostUsd(usageSoFar, this.config.pricing);
-          const projected = ledger.estimatedSpendUsd + delta;
-          return (
-            projected < bounds.softUsd &&
-            Math.max(projected, ledger.actualReportedSpendUsd) < bounds.capUsd
-          );
-        },
-      });
+      await this.rearmForNewUtcDay(nowUtc);
+      const campaign = await this.ensureInitialized(nowUtc);
+      const dateUtc = formatDateUtc(nowUtc);
+      const nowIso = nowUtc.toISOString();
 
-      const totalItemsScanned = output.itemsScanned;
-      let totalItemsOrganized = output.itemsOrganized;
-      const totalBytesProcessed = output.bytesProcessed;
-      const combinedSummaryActions = [...output.summaryActions];
-
-      let accumulatedUsage: UsageIncrement = { ...output.usage };
-      const primaryCostUsd = calculateUsageCostUsd(output.usage, this.config.pricing);
-
-      ledger = applyExecutionToLedger(ledger, {
-        usage: output.usage,
-        itemsScanned: output.itemsScanned,
-        itemsOrganized: output.itemsOrganized,
-        bytesProcessed: output.bytesProcessed,
-        summaryActions: output.summaryActions,
-        pricing: this.config.pricing,
-        nowIsoUtc: nowIso,
-      });
-      ledger.status = 'ACTIVE';
-      delete ledger.lastError;
-
-      wfState.status = 'ACTIVE';
-      wfState.totalLifetimeRuns += 1;
-      wfState.totalLifetimeItemsOrganized += output.itemsOrganized;
-      wfState.totalLifetimeSpendUsd = Number(
-        (wfState.totalLifetimeSpendUsd + primaryCostUsd).toFixed(6),
-      );
-      wfState.updatedAtUtc = nowIso;
-
-      await this.stateStore.saveDailyLedger(ledger);
-      await this.stateStore.saveWorkflowState(wfState);
+      const wfState = (await this.stateStore.getWorkflowState(workflowId))!;
+      const bounds = this.resolveWorkflowBounds(wfState);
+      let ledger =
+        (await this.stateStore.getDailyLedger(dateUtc, workflowId)) ??
+        createEmptyDailyLedger(workflowId, dateUtc);
 
       if (
-        !this.config.dryRun &&
-        this.ai &&
-        bounds.floorUsd > 0 &&
-        bounds.maxPassesPerTick > 0 &&
-        ledger.effectiveSpendUsd < bounds.floorUsd
+        campaign.systemPaused ||
+        !bounds.enabled ||
+        campaign.haltedByGlobalCap ||
+        campaign.campaignCompleted ||
+        (wfState.status !== 'ACTIVE' && wfState.status !== 'ERROR') ||
+        (ledger.status !== 'ACTIVE' && ledger.status !== 'ERROR')
       ) {
-        let pacingPasses = 0;
-        let totalControlsGenerated = 0;
-        let lastDossierJson = '';
-        const maxTickWallMs = 330_000;
+        return {
+          workflowId,
+          dateUtc,
+          skippedDueToBudget: true,
+          itemsScanned: 0,
+          itemsOrganized: 0,
+          bytesProcessed: 0,
+          summaryActions: [
+            `Skipped execution: workflow status is ${wfState.status} (daily effective spend $${ledger.effectiveSpendUsd.toFixed(4)}).`,
+          ],
+          usage: {},
+          postRunLedger: ledger,
+        };
+      }
 
-        while (
-          pacingPasses < bounds.maxPassesPerTick &&
-          ledger.effectiveSpendUsd < bounds.floorUsd &&
-          ledger.estimatedSpendUsd < bounds.softUsd &&
-          Date.now() - tickWallStartMs < maxTickWallMs
+      // Hard Daily Run-Count Fuse: physically prevents runaway retry loops regardless of token reporting
+      const maxDailyRunsFuse = Math.max(10, Math.ceil(bounds.capUsd * 12));
+      if (ledger.runsCount >= maxDailyRunsFuse) {
+        const fuseReason = `Hard daily run-count fuse (${ledger.runsCount}/${maxDailyRunsFuse} runs) reached; suspending workflow until 00:05 UTC`;
+        await this.tripDailyCircuitBreaker(wfState, ledger, fuseReason, nowIso);
+        return {
+          workflowId,
+          dateUtc,
+          skippedDueToBudget: true,
+          itemsScanned: 0,
+          itemsOrganized: 0,
+          bytesProcessed: 0,
+          summaryActions: [fuseReason],
+          usage: {},
+          postRunLedger: ledger,
+        };
+      }
+
+      const preCheck = evaluateDailyBudgetThresholds(
+        ledger,
+        bounds.softUsd,
+        bounds.capUsd,
+        bounds.floorUsd,
+      );
+      if (preCheck.shouldStop) {
+        await this.tripDailyCircuitBreaker(
+          wfState,
+          ledger,
+          preCheck.reason ?? 'Daily budget target reached prior to execution',
+          nowIso,
+        );
+        return {
+          workflowId,
+          dateUtc,
+          skippedDueToBudget: true,
+          itemsScanned: 0,
+          itemsOrganized: 0,
+          bytesProcessed: 0,
+          summaryActions: [preCheck.reason ?? 'Stopped prior to run'],
+          usage: {},
+          postRunLedger: ledger,
+        };
+      }
+
+      const handler = resolveWorkflowHandler(workflowId);
+      const definition = WORKFLOW_REGISTRY.find((d) => d.id === workflowId)!;
+      const isFirstRunOfDay = ledger.runsCount === 0;
+
+      try {
+        const output = await handler.execute({
+          config: this.config,
+          dateUtc,
+          nowUtc,
+          dryRun: this.config.dryRun,
+          storage: this.storage,
+          arm: this.arm,
+          ai: this.ai,
+          startingLedger: ledger,
+          canAffordIncrement: (usageSoFar: UsageIncrement) => {
+            const delta = calculateUsageCostUsd(usageSoFar, this.config.pricing);
+            const projected = ledger.estimatedSpendUsd + delta;
+            return (
+              projected < bounds.softUsd &&
+              Math.max(projected, ledger.actualReportedSpendUsd) < bounds.capUsd
+            );
+          },
+        });
+
+        const totalItemsScanned = output.itemsScanned;
+        let totalItemsOrganized = output.itemsOrganized;
+        const totalBytesProcessed = output.bytesProcessed;
+        const combinedSummaryActions = [...output.summaryActions];
+
+        // Include fixed daily worker RG host Storage Account baseline (~$0.033) on Run #1 so metered spend matches Azure Cost Management actuals
+        const dailyHostStorageBaselineOps =
+          !this.config.dryRun && isFirstRunOfDay && bounds.floorUsd > 0 ? 6_000 : 0;
+        const initialUsageWithBaseline: UsageIncrement = {
+          ...output.usage,
+          storageWriteOps:
+            (output.usage.storageWriteOps ?? 0) + dailyHostStorageBaselineOps,
+        };
+
+        let accumulatedUsage: UsageIncrement = { ...initialUsageWithBaseline };
+        const primaryCostUsd = calculateUsageCostUsd(
+          initialUsageWithBaseline,
+          this.config.pricing,
+        );
+
+        ledger = applyExecutionToLedger(ledger, {
+          usage: initialUsageWithBaseline,
+          itemsScanned: output.itemsScanned,
+          itemsOrganized: output.itemsOrganized,
+          bytesProcessed: output.bytesProcessed,
+          summaryActions: output.summaryActions,
+          pricing: this.config.pricing,
+          nowIsoUtc: nowIso,
+        });
+        ledger.status = 'ACTIVE';
+        delete ledger.lastError;
+
+        wfState.status = 'ACTIVE';
+        wfState.totalLifetimeRuns += 1;
+        wfState.totalLifetimeItemsOrganized += output.itemsOrganized;
+        wfState.totalLifetimeSpendUsd = Number(
+          (wfState.totalLifetimeSpendUsd + primaryCostUsd).toFixed(6),
+        );
+        wfState.updatedAtUtc = nowIso;
+
+        await this.stateStore.saveDailyLedger(ledger);
+        await this.stateStore.saveWorkflowState(wfState);
+
+        if (
+          !this.config.dryRun &&
+          this.ai &&
+          bounds.floorUsd > 0 &&
+          bounds.maxPassesPerTick > 0 &&
+          ledger.effectiveSpendUsd < bounds.floorUsd
         ) {
-          pacingPasses += 1;
-          const dossier = await this.ai.synthesizeDeepGovernanceDossier({
-            workflowId,
-            displayName: definition.displayName,
-            dateUtc,
-            passNumber: ledger.runsCount * 100 + pacingPasses,
-            telemetrySnapshot: JSON.stringify({
-              workflowId,
-              dateUtc,
-              intensityProfile: bounds.intensityProfile,
-              itemsScanned: totalItemsScanned,
-              itemsOrganized: totalItemsOrganized,
-              recentActions: combinedSummaryActions.slice(-4),
-              currentDailySpendUsd: ledger.effectiveSpendUsd,
-              targetFloorUsd: bounds.floorUsd,
-            }),
-          });
+          let pacingPasses = 0;
+          let pacingSpendUsd = 0;
+          let totalControlsGenerated = 0;
+          let lastDossierJson = '';
+          const maxTickWallMs = 210_000;
 
-          const passUsage: UsageIncrement = {
-            functionExecutions: 0,
-            aiPromptTokens: dossier.usage.promptTokens,
-            aiCachedPromptTokens: dossier.usage.cachedPromptTokens,
-            aiCompletionTokens: dossier.usage.completionTokens,
-            storageWriteOps: 0,
-          };
+          while (
+            pacingPasses < bounds.maxPassesPerTick &&
+            ledger.effectiveSpendUsd < bounds.floorUsd &&
+            ledger.estimatedSpendUsd < bounds.softUsd &&
+            Date.now() - tickWallStartMs < maxTickWallMs
+          ) {
+            // Re-read live ledger before every pass in case Controller synced Cost Management actuals or operator clicked Stop
+            const liveLedger = await this.stateStore.getDailyLedger(dateUtc, workflowId);
+            if (liveLedger) {
+              ledger.actualReportedSpendUsd = Math.max(
+                ledger.actualReportedSpendUsd,
+                liveLedger.actualReportedSpendUsd,
+              );
+              ledger.effectiveSpendUsd = Number(
+                Math.max(ledger.estimatedSpendUsd, ledger.actualReportedSpendUsd).toFixed(
+                  6,
+                ),
+              );
+              if (
+                liveLedger.status === 'PAUSED_MANUAL' ||
+                liveLedger.status === 'STOPPED_DAILY_BUDGET' ||
+                liveLedger.status === 'HALTED_GLOBAL_CAP'
+              ) {
+                ledger.status = liveLedger.status;
+                break;
+              }
+            }
 
-          const passCostUsd = calculateUsageCostUsd(passUsage, this.config.pricing);
-          const controlsCount = dossier.controls.length;
-          totalControlsGenerated += controlsCount;
-          totalItemsOrganized += controlsCount;
-          lastDossierJson = JSON.stringify(dossier, null, 2);
+            // Pre-flight headroom guard: never launch another pass if its projected cost would breach bounds.capUsd
+            const estNextPassUsd =
+              pacingPasses > 0 ? pacingSpendUsd / pacingPasses : 0.025;
+            if (
+              ledger.effectiveSpendUsd >= bounds.floorUsd ||
+              ledger.effectiveSpendUsd + estNextPassUsd > bounds.capUsd
+            ) {
+              break;
+            }
 
-          ledger = applyExecutionToLedger(ledger, {
-            usage: passUsage,
-            itemsScanned: controlsCount,
-            itemsOrganized: controlsCount,
-            bytesProcessed: Buffer.byteLength(lastDossierJson, 'utf8'),
-            summaryActions: [],
-            pricing: this.config.pricing,
-            nowIsoUtc: new Date().toISOString(),
-          });
+            pacingPasses += 1;
+            let dossier;
+            try {
+              dossier = await this.ai.synthesizeDeepGovernanceDossier({
+                workflowId,
+                displayName: definition.displayName,
+                dateUtc,
+                passNumber: ledger.runsCount * 100 + pacingPasses,
+                telemetrySnapshot: JSON.stringify({
+                  workflowId,
+                  dateUtc,
+                  intensityProfile: bounds.intensityProfile,
+                  itemsScanned: totalItemsScanned,
+                  itemsOrganized: totalItemsOrganized,
+                  recentActions: combinedSummaryActions.slice(-4),
+                  currentDailySpendUsd: ledger.effectiveSpendUsd,
+                  targetFloorUsd: bounds.floorUsd,
+                }),
+              });
+            } catch (aiErr) {
+              // Safety debit (~$0.035) if OpenAI HTTP timed out or failed mid-flight so failed calls never execute unbilled
+              const safetyUsage: UsageIncrement = {
+                functionExecutions: 0,
+                aiCompletionTokens: 7_000,
+              };
+              ledger = applyExecutionToLedger(ledger, {
+                usage: safetyUsage,
+                itemsScanned: 0,
+                itemsOrganized: 0,
+                bytesProcessed: 0,
+                summaryActions: [
+                  'Applied $0.035 safety meter reserve on interrupted AI inference call.',
+                ],
+                pricing: this.config.pricing,
+                nowIsoUtc: new Date().toISOString(),
+              });
+              await this.stateStore.saveDailyLedger(ledger);
+              throw aiErr;
+            }
 
-          accumulatedUsage = {
-            ...accumulatedUsage,
-            aiPromptTokens:
-              (accumulatedUsage.aiPromptTokens ?? 0) + dossier.usage.promptTokens,
-            aiCachedPromptTokens:
-              (accumulatedUsage.aiCachedPromptTokens ?? 0) +
-              dossier.usage.cachedPromptTokens,
-            aiCompletionTokens:
-              (accumulatedUsage.aiCompletionTokens ?? 0) +
-              dossier.usage.completionTokens,
-          };
+            const passUsage: UsageIncrement = {
+              functionExecutions: 0,
+              aiPromptTokens: dossier.usage.promptTokens,
+              aiCachedPromptTokens: dossier.usage.cachedPromptTokens,
+              aiCompletionTokens: dossier.usage.completionTokens,
+              storageWriteOps: 2,
+            };
 
-          wfState.totalLifetimeItemsOrganized += controlsCount;
-          wfState.totalLifetimeSpendUsd = Number(
-            (wfState.totalLifetimeSpendUsd + passCostUsd).toFixed(6),
+            const passCostUsd = calculateUsageCostUsd(passUsage, this.config.pricing);
+            pacingSpendUsd += passCostUsd;
+            const controlsCount = dossier.controls.length;
+            totalControlsGenerated += controlsCount;
+            totalItemsOrganized += controlsCount;
+            lastDossierJson = JSON.stringify(dossier, null, 2);
+
+            ledger = applyExecutionToLedger(ledger, {
+              usage: passUsage,
+              itemsScanned: controlsCount,
+              itemsOrganized: controlsCount,
+              bytesProcessed: Buffer.byteLength(lastDossierJson, 'utf8'),
+              summaryActions: [],
+              pricing: this.config.pricing,
+              nowIsoUtc: new Date().toISOString(),
+            });
+
+            accumulatedUsage = {
+              ...accumulatedUsage,
+              aiPromptTokens:
+                (accumulatedUsage.aiPromptTokens ?? 0) + dossier.usage.promptTokens,
+              aiCachedPromptTokens:
+                (accumulatedUsage.aiCachedPromptTokens ?? 0) +
+                dossier.usage.cachedPromptTokens,
+              aiCompletionTokens:
+                (accumulatedUsage.aiCompletionTokens ?? 0) +
+                dossier.usage.completionTokens,
+            };
+
+            wfState.totalLifetimeItemsOrganized += controlsCount;
+            wfState.totalLifetimeSpendUsd = Number(
+              (wfState.totalLifetimeSpendUsd + passCostUsd).toFixed(6),
+            );
+            wfState.updatedAtUtc = new Date().toISOString();
+
+            await this.stateStore.saveDailyLedger(ledger);
+            await this.stateStore.saveWorkflowState(wfState);
+          }
+
+          if (pacingPasses > 0) {
+            if (this.storage && lastDossierJson.length > 0) {
+              const container = this.config.targetContainers[0] ?? 'exports';
+              const dossierPath = `azurereupper-manifests/dossiers/${dateUtc}/${workflowId}-latest.json`;
+              await this.storage.writeBufferBlob(
+                container,
+                dossierPath,
+                Buffer.from(lastDossierJson, 'utf8'),
+                'application/json',
+                {
+                  workflow: workflowId,
+                  passes: String(pacingPasses),
+                  controls: String(totalControlsGenerated),
+                },
+              );
+            }
+            const pacingLine = `Synthesized ${pacingPasses} AI dossiers (${totalControlsGenerated} controls, ${bounds.intensityProfile}); daily spend $${ledger.effectiveSpendUsd.toFixed(4)} / [$${bounds.floorUsd.toFixed(2)}-$${bounds.capUsd.toFixed(2)}].`;
+            combinedSummaryActions.push(pacingLine);
+            ledger.recentActions = [...ledger.recentActions, pacingLine].slice(-12);
+            await this.stateStore.saveDailyLedger(ledger);
+          }
+        }
+
+        const postCheck = evaluateDailyBudgetThresholds(
+          ledger,
+          bounds.softUsd,
+          bounds.capUsd,
+          bounds.floorUsd,
+        );
+        if (postCheck.shouldStop) {
+          await this.tripDailyCircuitBreaker(
+            wfState,
+            ledger,
+            postCheck.reason ?? 'Daily workflow target reached',
+            new Date().toISOString(),
           );
-          wfState.updatedAtUtc = new Date().toISOString();
+        }
 
+        // Recompile race-free all-time spend from all daily ledger rows
+        const compiled = await this.compileAllTimeLedgerHistory();
+        const latestCampaign = (await this.stateStore.getCampaignState()) ?? campaign;
+        latestCampaign.cumulativeWorkerSpendUsd = Math.max(
+          latestCampaign.cumulativeWorkerSpendUsd,
+          compiled.compiledWorkerTotalUsd,
+        );
+        latestCampaign.cumulativeTotalSpendUsd = Number(
+          (
+            latestCampaign.cumulativeWorkerSpendUsd +
+            latestCampaign.cumulativeControlPlaneSpendUsd
+          ).toFixed(6),
+        );
+        latestCampaign.updatedAtUtc = new Date().toISOString();
+        await this.stateStore.saveCampaignState(latestCampaign);
+
+        if (latestCampaign.cumulativeTotalSpendUsd >= this.config.globalCampaignCapUsd) {
+          await this.tripGlobalKillSwitch(
+            latestCampaign,
+            dateUtc,
+            new Date().toISOString(),
+            `Global campaign spend ($${latestCampaign.cumulativeTotalSpendUsd.toFixed(2)}) reached cap ($${this.config.globalCampaignCapUsd.toFixed(2)})`,
+          );
+        }
+
+        return {
+          workflowId,
+          dateUtc,
+          skippedDueToBudget: false,
+          itemsScanned: totalItemsScanned,
+          itemsOrganized: totalItemsOrganized,
+          bytesProcessed: totalBytesProcessed,
+          summaryActions: combinedSummaryActions,
+          usage: accumulatedUsage,
+          postRunLedger: ledger,
+        };
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const conciseMsg = summarizeErrorMessage(rawMsg);
+
+        const errCheck = evaluateDailyBudgetThresholds(
+          ledger,
+          bounds.softUsd,
+          bounds.capUsd,
+          bounds.floorUsd,
+        );
+        if (errCheck.shouldStop) {
+          await this.tripDailyCircuitBreaker(
+            wfState,
+            ledger,
+            errCheck.reason ?? 'Daily target reached',
+            new Date().toISOString(),
+          );
+        } else {
+          ledger.status = 'ERROR';
+          ledger.lastError = conciseMsg;
+          ledger.recentActions = [...ledger.recentActions, `ERROR: ${conciseMsg}`].slice(
+            -12,
+          );
+          wfState.status = 'ERROR';
+          wfState.updatedAtUtc = new Date().toISOString();
           await this.stateStore.saveDailyLedger(ledger);
           await this.stateStore.saveWorkflowState(wfState);
         }
-
-        if (pacingPasses > 0) {
-          if (this.storage && lastDossierJson.length > 0) {
-            const container = this.config.targetContainers[0] ?? 'exports';
-            const dossierPath = `azurereupper-manifests/dossiers/${dateUtc}/${workflowId}-latest.json`;
-            await this.storage.writeBufferBlob(
-              container,
-              dossierPath,
-              Buffer.from(lastDossierJson, 'utf8'),
-              'application/json',
-              {
-                workflow: workflowId,
-                passes: String(pacingPasses),
-                controls: String(totalControlsGenerated),
-              },
-            );
-          }
-          const pacingLine = `Synthesized ${pacingPasses} AI dossiers (${totalControlsGenerated} controls, ${bounds.intensityProfile}); daily spend $${ledger.effectiveSpendUsd.toFixed(4)} / [$${bounds.floorUsd.toFixed(2)}-$${bounds.capUsd.toFixed(2)}].`;
-          combinedSummaryActions.push(pacingLine);
-          ledger.recentActions = [...ledger.recentActions, pacingLine].slice(-12);
-          await this.stateStore.saveDailyLedger(ledger);
-        }
+        throw err;
       }
-
-      const postCheck = evaluateDailyBudgetThresholds(
-        ledger,
-        bounds.softUsd,
-        bounds.capUsd,
-        bounds.floorUsd,
-      );
-      if (postCheck.shouldStop) {
-        await this.tripDailyCircuitBreaker(
-          wfState,
-          ledger,
-          postCheck.reason ?? 'Daily workflow target reached',
-          new Date().toISOString(),
-        );
-      }
-
-      // Recompile race-free all-time spend from all daily ledger rows
-      const compiled = await this.compileAllTimeLedgerHistory();
-      const latestCampaign = (await this.stateStore.getCampaignState()) ?? campaign;
-      latestCampaign.cumulativeWorkerSpendUsd = Math.max(
-        latestCampaign.cumulativeWorkerSpendUsd,
-        compiled.compiledWorkerTotalUsd,
-      );
-      latestCampaign.cumulativeTotalSpendUsd = Number(
-        (
-          latestCampaign.cumulativeWorkerSpendUsd +
-          latestCampaign.cumulativeControlPlaneSpendUsd
-        ).toFixed(6),
-      );
-      latestCampaign.updatedAtUtc = new Date().toISOString();
-      await this.stateStore.saveCampaignState(latestCampaign);
-
-      if (latestCampaign.cumulativeTotalSpendUsd >= this.config.globalCampaignCapUsd) {
-        await this.tripGlobalKillSwitch(
-          latestCampaign,
-          dateUtc,
-          new Date().toISOString(),
-          `Global campaign spend ($${latestCampaign.cumulativeTotalSpendUsd.toFixed(2)}) reached cap ($${this.config.globalCampaignCapUsd.toFixed(2)})`,
-        );
-      }
-
-      return {
-        workflowId,
-        dateUtc,
-        skippedDueToBudget: false,
-        itemsScanned: totalItemsScanned,
-        itemsOrganized: totalItemsOrganized,
-        bytesProcessed: totalBytesProcessed,
-        summaryActions: combinedSummaryActions,
-        usage: accumulatedUsage,
-        postRunLedger: ledger,
-      };
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const conciseMsg = summarizeErrorMessage(rawMsg);
-
-      // Even if a mid-tick failure occurs, check whether spend ALREADY met today's target first!
-      const errCheck = evaluateDailyBudgetThresholds(
-        ledger,
-        bounds.softUsd,
-        bounds.capUsd,
-        bounds.floorUsd,
-      );
-      if (errCheck.shouldStop) {
-        await this.tripDailyCircuitBreaker(
-          wfState,
-          ledger,
-          errCheck.reason ?? 'Daily target reached',
-          new Date().toISOString(),
-        );
-      } else {
-        ledger.status = 'ERROR';
-        ledger.lastError = conciseMsg;
-        ledger.recentActions = [...ledger.recentActions, `ERROR: ${conciseMsg}`].slice(-12);
-        wfState.status = 'ERROR';
-        wfState.updatedAtUtc = new Date().toISOString();
-        await this.stateStore.saveDailyLedger(ledger);
-        await this.stateStore.saveWorkflowState(wfState);
-      }
-      throw err;
+    } finally {
+      await this.stateStore.releaseWorkflowLease(workflowId, leaseOwnerId);
     }
   }
 
@@ -1244,15 +1365,14 @@ export class CampaignOrchestrator {
       return b.enabled ? acc + (b.floorUsd > 0 ? b.floorUsd : b.capUsd * 0.5) : acc;
     }, 0);
 
-    const observedDailyAvg =
-      campaign.currentDayNumber > 0
-        ? Math.max(campaign.cumulativeTotalSpendUsd, totalDailySpendUsd) /
-          campaign.currentDayNumber
-        : totalDailySpendUsd;
-
-    const effectiveDailyRate = Math.max(observedDailyAvg, configuredDailyRunRate);
+    const remainingTodayTarget = Math.max(0, configuredDailyRunRate - totalDailySpendUsd);
+    const futureDays = Math.max(0, campaign.targetDays - campaign.currentDayNumber);
     const projected60DaySpendUsd = Number(
-      (effectiveDailyRate * campaign.targetDays).toFixed(2),
+      (
+        campaign.cumulativeTotalSpendUsd +
+        remainingTodayTarget +
+        futureDays * configuredDailyRunRate
+      ).toFixed(2),
     );
 
     return {
