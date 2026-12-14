@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from '../config/env.js';
 import { createDashboardServer } from '../dashboard/server.js';
 import { renderDailyReportMarkdown } from '../reporting/dailyReporter.js';
 import { createRuntimeBundle } from '../runtime/bootstrap.js';
@@ -30,18 +35,127 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   return { command, flags };
 }
 
+interface SavedRemoteEndpoint {
+  readonly hudUrl: string;
+  readonly origin: string;
+  readonly key: string;
+}
+
+function readSavedRemoteEndpoint(cwd = process.cwd()): SavedRemoteEndpoint | undefined {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(currentDir, '..', '..');
+  const candidates = [
+    path.resolve(cwd, '.hud-connection.json'),
+    path.resolve(repoRoot, '.hud-connection.json'),
+  ];
+
+  for (const cfgPath of candidates) {
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const raw = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '').trim();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { hudUrl?: unknown };
+      const hudUrl = typeof parsed.hudUrl === 'string' ? parsed.hudUrl.trim() : '';
+      if (!hudUrl || hudUrl.startsWith('file:')) continue;
+      const u = new URL(hudUrl);
+      const key = u.hash.startsWith('#key=')
+        ? decodeURIComponent(u.hash.slice(5).trim())
+        : '';
+      return {
+        hudUrl,
+        origin: u.origin,
+        key,
+      };
+    } catch {
+      // Ignore malformed local connection cache and check next candidate
+    }
+  }
+  return undefined;
+}
+
+async function callRemoteControlPlane<T>(
+  endpoint: SavedRemoteEndpoint,
+  subPath: string,
+  method: 'GET' | 'POST',
+  body?: Record<string, unknown>,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (endpoint.key.length > 0) {
+    headers['x-functions-key'] = endpoint.key;
+    headers['Authorization'] = `Bearer ${endpoint.key}`;
+  }
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const res = await fetch(`${endpoint.origin}/api/control${subPath}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(
+      `Remote Control Plane returned HTTP ${res.status}: ${text || res.statusText}`,
+    );
+  }
+  return JSON.parse(text) as T;
+}
+
+function launchDesktopHud(compact: boolean): void {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(currentDir, '..', '..');
+
+  if (process.platform === 'win32') {
+    const psScript = path.join(repoRoot, 'Launch-AzureReUpper-HUD.ps1');
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psScript];
+    if (compact) args.push('-Compact');
+    const child = spawn('powershell.exe', args, {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    console.log('Launched AzureReUpper Windows Control Deck.');
+    return;
+  }
+
+  if (process.platform === 'darwin') {
+    const macScript = path.join(repoRoot, 'Launch-AzureReUpper-HUD.command');
+    const args = compact ? [macScript, '--compact'] : [macScript];
+    const child = spawn('bash', args, {
+      cwd: repoRoot,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    console.log('Launched AzureReUpper macOS Control Deck.');
+    return;
+  }
+
+  const saved = readSavedRemoteEndpoint(repoRoot);
+  console.log(
+    `Open Control Deck in browser: ${saved ? saved.hudUrl : 'http://127.0.0.1:4960'}`,
+  );
+}
+
 function printHelp(): void {
   console.log(`
-AzureReUpper v1.0.0 — Autonomous 60-Day Multi-Workflow Azure FinOps & Hygiene Agent
+AzureReUpper v1.3.1 — Autonomous 60-Day Multi-Workflow Azure FinOps & Hygiene Agent
 ===================================================================================
 
 Commands:
+  app [--compact]                          Launch Desktop FinOps Control Deck & Floating HUD
+  on | start                               Turn System ON (wake selected Azure workflows)
+  off | stop                               Turn System OFF (pause all 7 Azure workflows)
+  dashboard [--local-ledger] [--port N]    Launch local Control Plane HTTP dashboard (:4960)
   status [--local-ledger]                  Inspect 60-day campaign state & 7-workflow daily spend
   enforce [--local-ledger]                 Poll Cost Management + meter & stop workflows >= $1.00/day
   rearm [--local-ledger]                   Run 00:05 UTC daily re-arm check for next billing day
   run --workflow <wf01..wf07|all>          Execute one or all 7 autonomous cleaning workflows
   report [--local-ledger]                  Generate and dispatch daily report across configured channels
-  dashboard [--local-ledger] [--port N]    Launch live FinOps & workflow control-plane dashboard
   list-workflows                           Print all 7 Azure workflows, schedules, and Azure meters
   deploy-guide                             Print exact Azure Bicep & Function deployment commands
 
@@ -53,7 +167,7 @@ Common Flags:
 
 async function main(): Promise<void> {
   const { command, flags } = parseCliArgs(process.argv);
-  const useLocalLedger = Boolean(flags['local-ledger']);
+  let useLocalLedger = Boolean(flags['local-ledger']);
   const envOverrides: Partial<Record<string, string>> = {};
   if (flags['dry-run'] === true) {
     envOverrides['AZUREREUPPER_DRY_RUN'] = 'true';
@@ -64,6 +178,11 @@ async function main(): Promise<void> {
 
   if (command === 'help' || flags['help']) {
     printHelp();
+    return;
+  }
+
+  if (command === 'app' || command === 'hud' || command === 'launch') {
+    launchDesktopHud(Boolean(flags['compact']));
     return;
   }
 
@@ -103,7 +222,110 @@ Azure Subscription Provisioning (8 Isolated Resource Groups: 1 Control Plane + 7
     return;
   }
 
+  const preflightCfg = loadConfig(envOverrides);
+  const hasConfiguredStorage =
+    preflightCfg.storageConnectionString.length > 0 ||
+    preflightCfg.storageAccountName.length > 0 ||
+    preflightCfg.localStateDir.length > 0;
+
+  if (!useLocalLedger && !hasConfiguredStorage) {
+    if (command === 'dashboard') {
+      useLocalLedger = true;
+      console.log(
+        '[AzureReUpper] No Azure Storage env vars set locally — starting dashboard in local-ledger mode (./.azurereupper-local).',
+      );
+    } else if (
+      command === 'status' ||
+      command === 'enforce' ||
+      command === 'rearm' ||
+      command === 'report' ||
+      command === 'on' ||
+      command === 'start' ||
+      command === 'off' ||
+      command === 'stop'
+    ) {
+      const remote = readSavedRemoteEndpoint();
+      if (remote) {
+        if (command === 'on' || command === 'start') {
+          await callRemoteControlPlane<unknown>(remote, '/power-all', 'POST', {
+            mode: 'start_selected',
+          });
+          await callRemoteControlPlane<unknown>(remote, '/boost-all', 'POST').catch(
+            () => undefined,
+          );
+          console.log('AzureReUpper System ONLINE — active workflows started and triggered.');
+          return;
+        }
+        if (command === 'off' || command === 'stop') {
+          await callRemoteControlPlane<unknown>(remote, '/power-all', 'POST', {
+            mode: 'pause_all',
+          });
+          console.log('AzureReUpper System PAUSED (OFF) — all 7 worker runners stopped.');
+          return;
+        }
+        if (command === 'status') {
+          const resp = await callRemoteControlPlane<{
+            markdown?: string;
+            report?: Parameters<typeof renderDailyReportMarkdown>[0];
+          }>(remote, '/status', 'GET');
+          if (typeof resp.markdown === 'string' && resp.markdown.length > 0) {
+            console.log(resp.markdown);
+          } else if (resp.report) {
+            console.log(renderDailyReportMarkdown(resp.report));
+          } else {
+            console.log(JSON.stringify(resp, null, 2));
+          }
+          return;
+        }
+        if (command === 'enforce') {
+          const summary = await callRemoteControlPlane<unknown>(remote, '/enforce', 'POST');
+          console.log(JSON.stringify(summary, null, 2));
+          return;
+        }
+        if (command === 'rearm') {
+          const res = await callRemoteControlPlane<unknown>(remote, '/rearm', 'POST');
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        if (command === 'report') {
+          const resp = await callRemoteControlPlane<{
+            outcome?: {
+              markdown: string;
+              artifactLocation: string;
+              channelsDelivered: string[];
+              channelErrors: string[];
+            };
+          }>(remote, '/report', 'POST');
+          if (resp.outcome) {
+            console.log(resp.outcome.markdown);
+            console.log(
+              `\nReport persisted to: ${resp.outcome.artifactLocation}\nDelivered channels: ${resp.outcome.channelsDelivered.join(', ')}`,
+            );
+            if (resp.outcome.channelErrors.length > 0) {
+              console.error('Channel delivery warnings:', resp.outcome.channelErrors);
+            }
+          } else {
+            console.log(JSON.stringify(resp, null, 2));
+          }
+          return;
+        }
+      }
+    }
+  }
+
   const bundle = createRuntimeBundle({ useLocalLedger, envOverrides });
+
+  if (command === 'on' || command === 'start') {
+    await bundle.orchestrator.setAllWorkflowsPower('start_selected');
+    console.log('System ONLINE (local ledger).');
+    return;
+  }
+
+  if (command === 'off' || command === 'stop') {
+    await bundle.orchestrator.setAllWorkflowsPower('pause_all');
+    console.log('System PAUSED / OFF (local ledger).');
+    return;
+  }
 
   if (command === 'status') {
     const report = await bundle.orchestrator.buildDailyStatusReport();

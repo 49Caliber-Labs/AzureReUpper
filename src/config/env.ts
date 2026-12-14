@@ -36,6 +36,12 @@ function loadDotEnvIfPresent(envPath = path.resolve(process.cwd(), '.env')): voi
 }
 
 const EnvSchema = z.object({
+  AZUREREUPPER_ROLE: z
+    .string()
+    .default('controller')
+    .transform((v): 'controller' | 'worker' =>
+      v.trim().toLowerCase() === 'worker' ? 'worker' : 'controller',
+    ),
   AZURE_SUBSCRIPTION_ID: z.string().default(''),
   AZURE_TENANT_ID: z.string().default(''),
   AZURE_LOCATION: z.string().default('eastus2'),
@@ -178,6 +184,7 @@ export const DEFAULT_UNIT_PRICING: UnitPricingTable = resolveUnitPricing(
 );
 
 export interface AppConfig {
+  readonly role: 'controller' | 'worker';
   readonly subscriptionId: string;
   readonly tenantId: string;
   readonly location: string;
@@ -245,6 +252,7 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
   const prefix = parsed.AZUREREUPPER_RESOURCE_PREFIX;
 
   return {
+    role: parsed.AZUREREUPPER_ROLE,
     subscriptionId: parsed.AZURE_SUBSCRIPTION_ID,
     tenantId: parsed.AZURE_TENANT_ID,
     location: parsed.AZURE_LOCATION,

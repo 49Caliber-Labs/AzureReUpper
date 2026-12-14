@@ -7,5 +7,13 @@ local.settings.json
 *.log
 .azurereupper-local/
 coverage/
+clients/desktop/app/
+clients/mobile/www/
+clients/mobile/android/.gradle/
+clients/mobile/android/app/build/
+clients/mobile/android/build/
+clients/mobile/android/local.properties
+clients/mobile/ios/App/Pods/
+clients/mobile/ios/App/build/
 .DS_Store
 Thumbs.db

@@ -1,4 +1,4 @@
-name: Open-Source Release
+name: Multi-OS Open-Source Release
 
 on:
   push:
@@ -7,15 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to package and publish (e.g. v1.0.0)'
+        description: 'Existing git tag to package and publish (e.g. v1.3.1)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.3.1'
 
 permissions:
   contents: write
 
 jobs:
-  publish-release:
+  build-functions:
+    name: Azure Cloud Backend Bundle
     runs-on: ubuntu-latest
     env:
       TARGET_TAG: ${{ inputs.tag || github.ref_name }}
@@ -39,8 +40,197 @@ jobs:
 
       - name: Package Azure Functions Multi-Role Bundle
         run: |
-          zip -r azurereupper-${TARGET_TAG}-functions-bundle.zip \
-            host.json package.json package-lock.json LICENSE README.md Launch-AzureReUpper-HUD.ps1 Launch-AzureReUpper-HUD.cmd dist node_modules infra
+          mkdir -p release-out
+          zip -r "release-out/azurereupper-${TARGET_TAG}-functions-bundle.zip" \
+            host.json package.json package-lock.json LICENSE README.md SETUP_AND_RUN.md \
+            Launch-AzureReUpper-HUD.ps1 Launch-AzureReUpper-HUD.cmd Launch-AzureReUpper-HUD.command \
+            dist node_modules infra
+
+      - name: Upload Azure Functions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: functions-bundle
+          path: release-out/*.zip
+
+  build-windows:
+    name: Windows PC App (.exe)
+    runs-on: windows-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build Core & Windows Desktop Executables
+        run: |
+          npm ci
+          npm run build
+          npm --prefix clients/desktop install
+          npm --prefix clients/desktop run dist:win
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          Get-ChildItem dist/desktop/*.exe | ForEach-Object {
+            if ($_.Name -match 'portable') {
+              Copy-Item $_.FullName "release-out/AzureReUpper-${env:TARGET_TAG}-Windows-x64-Portable.exe"
+            } else {
+              Copy-Item $_.FullName "release-out/AzureReUpper-${env:TARGET_TAG}-Windows-x64-Setup.exe"
+            }
+          }
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: release-out/*.exe
+
+  build-macos:
+    name: macOS App (.dmg & .app)
+    runs-on: macos-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build Core, Lightweight macOS .app & Electron Universal .dmg
+        run: |
+          npm ci
+          npm run build
+          mkdir -p release-out
+          bash infra/scripts/build-macos-app.sh
+          (cd dist/macos && zip -r "../../release-out/AzureReUpper-${TARGET_TAG}-macOS-Lightweight-App.zip" AzureReUpper.app)
+          npm --prefix clients/desktop install
+          npm --prefix clients/desktop run dist:mac
+          for f in dist/desktop/*.dmg; do
+            [ -f "$f" ] && cp "$f" "release-out/AzureReUpper-${TARGET_TAG}-macOS-universal.dmg"
+          done
+          for f in dist/desktop/*mac*.zip; do
+            [ -f "$f" ] && cp "$f" "release-out/AzureReUpper-${TARGET_TAG}-macOS-universal.zip"
+          done
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-binaries
+          path: release-out/*macOS*
+
+  build-android:
+    name: Android App (.apk)
+    runs-on: ubuntu-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 (Required for Capacitor 7 Android Gradle Plugin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build Android APK
+        run: |
+          npm ci
+          npm run build
+          npm --prefix clients/mobile install
+          npm --prefix clients/mobile run init-platforms
+          chmod +x clients/mobile/android/gradlew
+          (cd clients/mobile/android && ./gradlew assembleDebug)
+          mkdir -p release-out
+          cp clients/mobile/android/app/build/outputs/apk/debug/app-debug.apk "release-out/AzureReUpper-${TARGET_TAG}-Android.apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-out/*.apk
+
+  build-ios:
+    name: iOS App (Xcode & Simulator Bundle)
+    runs-on: macos-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Sync iOS Project & Compile Simulator Bundle
+        run: |
+          npm ci
+          npm run build
+          npm --prefix clients/mobile install
+          npm --prefix clients/mobile run init-platforms
+          if [ -f "clients/mobile/ios/App/Podfile" ]; then
+            (cd clients/mobile/ios/App && pod install)
+          fi
+          mkdir -p release-out
+          (cd clients/mobile && zip -rq "../../release-out/AzureReUpper-${TARGET_TAG}-iOS-Xcode-Project.zip" ios capacitor.config.json package.json)
+          if [ -d "clients/mobile/ios/App/App.xcworkspace" ]; then
+            xcodebuild -workspace clients/mobile/ios/App/App.xcworkspace -scheme App -sdk iphonesimulator -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath build/ios-sim
+          else
+            xcodebuild -project clients/mobile/ios/App/App.xcodeproj -scheme App -sdk iphonesimulator -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath build/ios-sim
+          fi
+          (cd build/ios-sim/Build/Products/Release-iphonesimulator && zip -rq "../../../../../release-out/AzureReUpper-${TARGET_TAG}-iOS-Simulator.app.zip" App.app)
+
+      - name: Upload iOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-bundles
+          path: release-out/*iOS*
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-functions, build-windows, build-macos, build-android, build-ios]
+    runs-on: ubuntu-latest
+    env:
+      TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected-artifacts
+          merge-multiple: true
 
       - name: Create GitHub Open-Source Release
         uses: softprops/action-gh-release@v2
@@ -48,14 +238,18 @@ jobs:
           tag_name: ${{ env.TARGET_TAG }}
           generate_release_notes: true
           files: |
-            azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip
+            collected-artifacts/*
+            SETUP_AND_RUN.md
             storefront/product.json
           body: |
-            ## AzureReUpper ${{ env.TARGET_TAG }} — Open-Source Release (49Caliber Labs)
+            ## AzureReUpper ${{ env.TARGET_TAG }} — Multi-OS FinOps Release (49Caliber Labs)
 
-            Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator across 7 isolated Resource Groups with dedicated per-RG AI Foundry meters, active `[$1.03, $1.10]/day` FinOps pacing & circuit breakers, and `<$500` (`$480.00`) global campaign ceiling.
+            Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator across 7 isolated Resource Groups with dedicated per-RG AI Foundry meters, color-coded workflow status outlines (**Green = Active**, **Red = Stopped**, **Orange/Yellow = Error**), high-contrast daily dollar callouts, active `[$1.03, $1.10]/day` FinOps pacing & circuit breakers, and `<$500` (`$480.00`) global campaign ceiling.
 
-            ### Included Artifacts
-            - **`azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip`**: Pre-built Node.js 22 Azure Functions deployment archive for Control Plane (`func-*-ctrl`) and all 7 isolated Worker Function Apps (`func-*-wf01` .. `wf07`).
-            - **`infra/main.bicep`**: Subscription-scoped Bicep Infrastructure-as-Code provisioning 8 isolated Resource Groups (`FC1` Flex Consumption), Managed Identities, 7 dedicated Azure AI Foundry deployments, Azure Communication Services Email, and least-privilege RBAC.
-            - **`storefront/product.json`**: Official 49Caliber Storefront catalog manifest.
+            ### Multi-Platform Client Downloads & Cloud Bundle
+            - **Windows PC**: `AzureReUpper-${{ env.TARGET_TAG }}-Windows-x64-Portable.exe` & `Setup.exe` (plus zero-install `Launch-AzureReUpper-HUD.cmd`)
+            - **macOS (Apple Silicon & Intel)**: `AzureReUpper-${{ env.TARGET_TAG }}-macOS-universal.dmg` & `Lightweight-App.zip` (plus `Launch-AzureReUpper-HUD.command`)
+            - **Android**: `AzureReUpper-${{ env.TARGET_TAG }}-Android.apk` (or instant Chrome PWA install from `/api/hud`)
+            - **iOS (iPhone & iPad)**: Instant zero-certificate Safari **"Add to Home Screen"** standalone app from `/api/hud`, plus `AzureReUpper-${{ env.TARGET_TAG }}-iOS-Xcode-Project.zip` & `iOS-Simulator.app.zip`
+            - **Azure Cloud Backend**: `azurereupper-${{ env.TARGET_TAG }}-functions-bundle.zip` (Node.js 22 multi-role archive for Control Plane + 7 Workers)
+            - **Full Setup & Run Guide**: `SETUP_AND_RUN.md`

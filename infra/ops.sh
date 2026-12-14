@@ -2,13 +2,14 @@
 set -euo pipefail
 
 # ============================================================================
-# AzureReUpper v1.2.0 — Operator Console (Cloud Shell / Bash)
+# AzureReUpper v1.3.1 — Operator Console (Cloud Shell / Bash)
 # Usage:
 #   bash infra/ops.sh hud         # Print 1-click Live Control Deck & Floating HUD URL
 #   bash infra/ops.sh status      # Live state of all 8 Function Apps + 60-day spend ledger
-#   bash infra/ops.sh off         # Pause all 7 worker apps (add --all to stop controller too)
-#   bash infra/ops.sh on          # Start controller + all 7 worker apps
+#   bash infra/ops.sh off         # Turn System OFF (pause all 7 worker apps; --all stops controller)
+#   bash infra/ops.sh on          # Turn System ON (wake controller + selected worker apps)
 #   bash infra/ops.sh kickstart   # Trigger immediate execution tick on all 7 workers
+#   bash infra/ops.sh update      # Pull latest code, build, and redeploy all 8 Function Apps
 #   bash infra/ops.sh enforce     # Run immediate [$1.03, $1.10] budget enforcement check
 #   bash infra/ops.sh report      # Generate & email immediate Daily Status Report
 # ============================================================================
@@ -19,6 +20,8 @@ PREFIX="${AZUREREUPPER_RESOURCE_PREFIX:-azurereupper}"
 CTRL_RG="rg-${PREFIX}-ctrl"
 CTRL_APP="func-${PREFIX}-ctrl"
 WORKERS=("wf01" "wf02" "wf03" "wf04" "wf05" "wf06" "wf07")
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 get_site_prop() {
   local rg="$1"
@@ -103,7 +106,9 @@ PY
     ;;
 
   off|stop)
-    echo "==> Stopping all 7 autonomous worker Function Apps..."
+    echo "==> Turning System OFF (pausing all 7 autonomous worker Function Apps)..."
+    IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
+    curl -fsSL -X POST -H "Content-Type: application/json" -d '{"mode":"pause_all"}' "${BASE_URL}/api/control/power-all?code=${KEY}" >/dev/null 2>&1 || true
     for s in "${WORKERS[@]}"; do
       echo "    Stopping func-${PREFIX}-${s} ..."
       az functionapp stop -g "rg-${PREFIX}-${s}" -n "func-${PREFIX}-${s}"
@@ -112,18 +117,21 @@ PY
       echo "    Stopping controller ${CTRL_APP} ..."
       az functionapp stop -g "${CTRL_RG}" -n "${CTRL_APP}"
     else
-      echo "    (Controller ${CTRL_APP} left running so status/dawn-rearm stays reachable; pass '--all' to stop controller too.)"
+      echo "    (Controller ${CTRL_APP} left running so HUD & 00:05 UTC rollover stay reachable.)"
     fi
     echo "==> Done."
     ;;
 
   on|start)
-    echo "==> Starting Controller and all 7 worker Function Apps..."
-    for s in ctrl "${WORKERS[@]}"; do
+    echo "==> Turning System ON (starting Controller and selected worker Function Apps)..."
+    az functionapp start -g "${CTRL_RG}" -n "${CTRL_APP}"
+    for s in "${WORKERS[@]}"; do
       echo "    Starting func-${PREFIX}-${s} ..."
       az functionapp start -g "rg-${PREFIX}-${s}" -n "func-${PREFIX}-${s}"
     done
-    echo "==> All 8 Function Apps are Running."
+    IFS='|' read -r BASE_URL KEY <<< "$(get_ctrl_endpoint)"
+    curl -fsSL -X POST -H "Content-Type: application/json" -d '{"mode":"start_selected"}' "${BASE_URL}/api/control/power-all?code=${KEY}" >/dev/null 2>&1 || true
+    echo "==> System ONLINE."
     ;;
 
   kickstart)
@@ -140,7 +148,50 @@ PY
       echo "    Dispatching async tick to ${APP} (${HOST}) ..."
       nohup curl -fsSL -X POST "https://${HOST}/api/tick?code=${WKEY}" >/dev/null 2>&1 &
     done
-    echo "==> Dispatched! Run 'bash infra/ops.sh status' in ~60-90 seconds to watch daily spend climb toward \$1.03."
+    echo "==> Dispatched! Run 'bash infra/ops.sh status' in ~60-90 seconds to watch daily spend climb."
+    ;;
+
+  update|redeploy)
+    cd "${REPO_ROOT}"
+    echo "==> Updating AzureReUpper code & rebuilding Functions bundle..."
+    git pull --ff-only || true
+    npm ci
+    npm run build
+    UPDATE_ZIP="/tmp/azurereupper-functions-update.zip"
+    rm -f "${UPDATE_ZIP}"
+    zip -rq "${UPDATE_ZIP}" host.json package.json package-lock.json LICENSE README.md dist node_modules
+
+    TARGETS=(
+      "rg-${PREFIX}-ctrl:func-${PREFIX}-ctrl"
+      "rg-${PREFIX}-wf01:func-${PREFIX}-wf01"
+      "rg-${PREFIX}-wf02:func-${PREFIX}-wf02"
+      "rg-${PREFIX}-wf03:func-${PREFIX}-wf03"
+      "rg-${PREFIX}-wf04:func-${PREFIX}-wf04"
+      "rg-${PREFIX}-wf05:func-${PREFIX}-wf05"
+      "rg-${PREFIX}-wf06:func-${PREFIX}-wf06"
+      "rg-${PREFIX}-wf07:func-${PREFIX}-wf07"
+    )
+    for entry in "${TARGETS[@]}"; do
+      RG="${entry%%:*}"
+      APP="${entry##*:}"
+      echo "==> Deploying ${APP} in ${RG} ..."
+      for attempt in 1 2 3; do
+        if az functionapp deployment source config-zip \
+          --resource-group "${RG}" \
+          --name "${APP}" \
+          --src "${UPDATE_ZIP}"; then
+          break
+        fi
+        if [[ ${attempt} -eq 3 ]]; then
+          echo "ERROR: Failed to deploy ${APP} after 3 attempts." >&2
+          exit 1
+        fi
+        sleep 6
+      done
+    done
+    rm -f "${UPDATE_ZIP}"
+    echo "==> All 8 Azure Function Apps updated to v1.3.1!"
+    bash "${SCRIPT_DIR}/ops.sh" hud || true
     ;;
 
   enforce)
@@ -156,7 +207,7 @@ PY
     ;;
 
   *)
-    echo "Usage: bash infra/ops.sh {hud|status|on|off [--all]|kickstart|enforce|report}" >&2
+    echo "Usage: bash infra/ops.sh {hud|status|on|off [--all]|kickstart|update|enforce|report}" >&2
     exit 1
     ;;
 esac

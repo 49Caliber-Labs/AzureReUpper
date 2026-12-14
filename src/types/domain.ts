@@ -216,6 +216,7 @@ export interface CampaignState {
   dailySoftLimitUsd: number;
   campaignCompleted: boolean;
   haltedByGlobalCap: boolean;
+  systemPaused?: boolean;
   updatedAtUtc: string;
 }
 
@@ -259,6 +260,7 @@ export interface DailyStatusReport {
   readonly controlPlaneDailySpendUsd: number;
   readonly totalDailySpendUsd: number;
   readonly dryRunMode: boolean;
+  readonly systemPaused?: boolean;
   readonly workflows: WorkflowDailyLedger[];
   readonly workflowConfigs?: WorkflowPersistentState[];
   readonly dailyHistory?: DailySpendHistoryEntry[];

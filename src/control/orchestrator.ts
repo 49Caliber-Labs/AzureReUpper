@@ -39,6 +39,11 @@ export function computeCampaignDayNumber(startDateUtc: string, currentDateUtc: s
   return Math.max(1, diffDays + 1);
 }
 
+function summarizeErrorMessage(raw: string): string {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  return compact.length > 260 ? `${compact.slice(0, 257)}...` : compact;
+}
+
 export interface WorkflowEffectiveBounds {
   readonly enabled: boolean;
   readonly floorUsd: number;
@@ -76,6 +81,28 @@ export class CampaignOrchestrator {
     this.arm = deps.arm;
     this.storage = deps.storage;
     this.ai = deps.ai;
+  }
+
+  /**
+   * Only the Control Plane Managed Identity holds Website Contributor to start/stop Function Apps.
+   * Worker Function Apps only hold Reader + Tag Contributor and must never call ARM start/stop on themselves.
+   */
+  private canManageComputeApps(): boolean {
+    return Boolean(this.arm && this.config.role !== 'worker');
+  }
+
+  private async safeStopApp(rg: string, appName: string): Promise<void> {
+    if (!this.canManageComputeApps() || !this.arm) return;
+    try {
+      await this.arm.stopFunctionApp(rg, appName);
+    } catch {
+      // Non-fatal: Table Storage circuit breaker state already blocks further execution
+    }
+  }
+
+  private async safeStartApp(rg: string, appName: string): Promise<void> {
+    if (!this.canManageComputeApps() || !this.arm) return;
+    await this.arm.startFunctionApp(rg, appName);
   }
 
   public resolveWorkflowBounds(wfState: WorkflowPersistentState): WorkflowEffectiveBounds {
@@ -133,6 +160,7 @@ export class CampaignOrchestrator {
         dailySoftLimitUsd: this.config.dailySoftLimitUsd,
         campaignCompleted: false,
         haltedByGlobalCap: false,
+        systemPaused: false,
         updatedAtUtc: nowIso,
       };
       await this.stateStore.saveCampaignState(campaign);
@@ -180,6 +208,7 @@ export class CampaignOrchestrator {
           existing ?? (await this.stateStore.getWorkflowState(def.id))!;
         const freshLedger = createEmptyDailyLedger(def.id, dateUtc);
         if (
+          campaign.systemPaused === true ||
           currentState.enabled === false ||
           currentState.status === 'PAUSED_MANUAL'
         ) {
@@ -196,6 +225,10 @@ export class CampaignOrchestrator {
           freshLedger.status = 'STOPPED_DAILY_BUDGET';
         }
         await this.stateStore.saveDailyLedger(freshLedger);
+      } else if (ledger.status !== 'ERROR' && ledger.lastError) {
+        // Self-heal stale historical errors left over on recovered or target-met rows
+        delete ledger.lastError;
+        await this.stateStore.saveDailyLedger(ledger);
       }
     }
 
@@ -276,13 +309,16 @@ export class CampaignOrchestrator {
 
   /**
    * Interactive operator power control for an individual workflow ('start', 'pause', 'stop_today').
+   * IMPORTANT: 'pause' pauses execution WITHOUT clearing `enabled` ("Include in 60d"),
+   * so clicking Master System ON ('start_selected') brings paused workflows right back online.
    */
   public async setWorkflowPower(
     workflowId: WorkflowId,
     action: 'start' | 'pause' | 'stop_today',
     nowUtc = new Date(),
+    options?: { dispatchTickOnStart?: boolean; skipCampaignUpdate?: boolean },
   ): Promise<WorkflowPersistentState> {
-    await this.ensureInitialized(nowUtc);
+    const campaign = await this.ensureInitialized(nowUtc);
     const dateUtc = formatDateUtc(nowUtc);
     const nowIso = nowUtc.toISOString();
 
@@ -292,53 +328,100 @@ export class CampaignOrchestrator {
       createEmptyDailyLedger(workflowId, dateUtc);
 
     if (action === 'pause') {
-      if (this.arm) {
-        await this.arm.stopFunctionApp(wfState.resourceGroupName, wfState.functionAppName);
-      }
-      wfState.enabled = false;
       wfState.status = 'PAUSED_MANUAL';
       wfState.lastStoppedDateUtc = dateUtc;
       wfState.updatedAtUtc = nowIso;
 
       ledger.status = 'PAUSED_MANUAL';
+      delete ledger.lastError;
       ledger.recentActions = [
         ...ledger.recentActions,
-        `Manually PAUSED via Control Panel at ${nowIso}.`,
+        `Manually PAUSED via Control Deck at ${nowIso}.`,
       ].slice(-12);
-    } else if (action === 'stop_today') {
-      if (this.arm) {
-        await this.arm.stopFunctionApp(wfState.resourceGroupName, wfState.functionAppName);
-      }
+
+      await this.stateStore.saveWorkflowState(wfState);
+      await this.stateStore.saveDailyLedger(ledger);
+      await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
+      return wfState;
+    }
+
+    if (action === 'stop_today') {
       wfState.status = 'STOPPED_DAILY_BUDGET';
       wfState.lastStoppedDateUtc = dateUtc;
       wfState.updatedAtUtc = nowIso;
 
       ledger.status = 'STOPPED_DAILY_BUDGET';
+      delete ledger.lastError;
       ledger.budgetTrippedAtUtc = nowIso;
-      ledger.budgetTripReason = 'Operator stopped runner for remainder of current UTC day (will re-arm at 00:05 UTC)';
+      ledger.budgetTripReason =
+        'Operator finished runner for current UTC day (auto-restarts at 00:05 UTC)';
       ledger.recentActions = [
         ...ledger.recentActions,
-        `Stopped for today via Control Panel at ${nowIso}; auto-resumes 00:05 UTC.`,
+        `Finished for today via Control Deck at ${nowIso}; auto-restarts 00:05 UTC.`,
       ].slice(-12);
-    } else {
-      // 'start'
-      if (this.arm) {
-        await this.arm.startFunctionApp(wfState.resourceGroupName, wfState.functionAppName);
-      }
-      wfState.enabled = true;
-      wfState.status = 'ACTIVE';
-      wfState.lastStartedDateUtc = dateUtc;
+
+      await this.stateStore.saveWorkflowState(wfState);
+      await this.stateStore.saveDailyLedger(ledger);
+      await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
+      return wfState;
+    }
+
+    // action === 'start'
+    wfState.enabled = true;
+    if (!options?.skipCampaignUpdate && campaign.systemPaused) {
+      campaign.systemPaused = false;
+      campaign.updatedAtUtc = nowIso;
+      await this.stateStore.saveCampaignState(campaign);
+    }
+
+    const bounds = this.resolveWorkflowBounds(wfState);
+    const alreadyMetToday =
+      (bounds.floorUsd > 0 && ledger.effectiveSpendUsd >= bounds.floorUsd) ||
+      ledger.effectiveSpendUsd >= bounds.capUsd;
+
+    if (alreadyMetToday) {
+      wfState.status = 'STOPPED_DAILY_BUDGET';
+      wfState.lastStoppedDateUtc = dateUtc;
       wfState.updatedAtUtc = nowIso;
 
-      ledger.status = 'ACTIVE';
+      ledger.status = 'STOPPED_DAILY_BUDGET';
+      delete ledger.lastError;
+      ledger.budgetTripReason =
+        ledger.budgetTripReason ??
+        `Daily target ($${ledger.effectiveSpendUsd.toFixed(4)}) already achieved today; armed for 00:05 UTC next day`;
       ledger.recentActions = [
         ...ledger.recentActions,
-        `Started / Resumed via Control Panel at ${nowIso}.`,
+        `Armed for 60d rotation at ${nowIso} (today's $${ledger.effectiveSpendUsd.toFixed(4)} target already complete; resets 00:05 UTC).`,
       ].slice(-12);
+
+      await this.stateStore.saveWorkflowState(wfState);
+      await this.stateStore.saveDailyLedger(ledger);
+      return wfState;
     }
+
+    wfState.status = 'ACTIVE';
+    wfState.lastStartedDateUtc = dateUtc;
+    wfState.updatedAtUtc = nowIso;
+
+    ledger.status = 'ACTIVE';
+    delete ledger.lastError;
+    ledger.recentActions = [
+      ...ledger.recentActions,
+      `Started / Online via Control Deck at ${nowIso}.`,
+    ].slice(-12);
 
     await this.stateStore.saveWorkflowState(wfState);
     await this.stateStore.saveDailyLedger(ledger);
+
+    if (this.canManageComputeApps() && this.arm) {
+      await this.safeStartApp(wfState.resourceGroupName, wfState.functionAppName);
+      if (options?.dispatchTickOnStart && this.arm.triggerFunctionAppTickAsync) {
+        await this.arm
+          .triggerFunctionAppTickAsync(wfState.resourceGroupName, wfState.functionAppName)
+          .catch(() => undefined);
+      }
+    }
+
     return wfState;
   }
 
@@ -350,7 +433,7 @@ export class CampaignOrchestrator {
     patch: WorkflowPolicyPatch,
     nowUtc = new Date(),
   ): Promise<WorkflowPersistentState> {
-    await this.ensureInitialized(nowUtc);
+    const campaign = await this.ensureInitialized(nowUtc);
     const dateUtc = formatDateUtc(nowUtc);
     const nowIso = nowUtc.toISOString();
 
@@ -386,25 +469,48 @@ export class CampaignOrchestrator {
     if (typeof patch.enabled === 'boolean') {
       wfState.enabled = patch.enabled;
       if (!patch.enabled) {
-        if (this.arm) {
-          await this.arm.stopFunctionApp(
-            wfState.resourceGroupName,
-            wfState.functionAppName,
-          );
-        }
         wfState.status = 'PAUSED_MANUAL';
         wfState.lastStoppedDateUtc = dateUtc;
         ledger.status = 'PAUSED_MANUAL';
-      } else if (wfState.status === 'PAUSED_MANUAL') {
-        if (this.arm) {
-          await this.arm.startFunctionApp(
-            wfState.resourceGroupName,
-            wfState.functionAppName,
-          );
+        delete ledger.lastError;
+        await this.stateStore.saveWorkflowState(wfState);
+        await this.stateStore.saveDailyLedger(ledger);
+        await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
+        return wfState;
+      }
+
+      if (wfState.status === 'PAUSED_MANUAL' && !campaign.systemPaused) {
+        const boundsAfterEnable = this.resolveWorkflowBounds(wfState);
+        const metToday =
+          (boundsAfterEnable.floorUsd > 0 &&
+            ledger.effectiveSpendUsd >= boundsAfterEnable.floorUsd) ||
+          ledger.effectiveSpendUsd >= boundsAfterEnable.capUsd;
+        if (metToday) {
+          wfState.status = 'STOPPED_DAILY_BUDGET';
+          ledger.status = 'STOPPED_DAILY_BUDGET';
+        } else {
+          wfState.status = 'ACTIVE';
+          wfState.lastStartedDateUtc = dateUtc;
+          ledger.status = 'ACTIVE';
+          await this.safeStartApp(wfState.resourceGroupName, wfState.functionAppName);
         }
+      }
+    } else if (
+      wfState.enabled !== false &&
+      !campaign.systemPaused &&
+      wfState.status === 'STOPPED_DAILY_BUDGET'
+    ) {
+      // If operator raised today's floor/cap above current spend, wake the workflow back up
+      const nextBounds = this.resolveWorkflowBounds(wfState);
+      const stillMet =
+        (nextBounds.floorUsd > 0 && ledger.effectiveSpendUsd >= nextBounds.floorUsd) ||
+        ledger.effectiveSpendUsd >= nextBounds.capUsd;
+      if (!stillMet) {
         wfState.status = 'ACTIVE';
         wfState.lastStartedDateUtc = dateUtc;
         ledger.status = 'ACTIVE';
+        delete ledger.lastError;
+        await this.safeStartApp(wfState.resourceGroupName, wfState.functionAppName);
       }
     }
 
@@ -415,25 +521,60 @@ export class CampaignOrchestrator {
   }
 
   /**
-   * Master power switch: 'start_selected' wakes all enabled workflows; 'pause_all' stops all 7 runners.
+   * Master System Power Switch:
+   * - 'start_selected': Turns System ON, wakes all included workflows in parallel, and dispatches live ticks.
+   *   Self-heals if a legacy v1.2.0 pause_all previously set `enabled: false` on all 7 workflows.
+   * - 'pause_all': Turns System OFF, pauses all 7 workflows in parallel while preserving `enabled` selections.
    */
   public async setAllWorkflowsPower(
     mode: 'start_selected' | 'pause_all',
     nowUtc = new Date(),
+    options?: { dispatchTickOnStart?: boolean },
   ): Promise<WorkflowPersistentState[]> {
-    await this.ensureInitialized(nowUtc);
-    const out: WorkflowPersistentState[] = [];
-    for (const def of WORKFLOW_REGISTRY) {
-      const st = (await this.stateStore.getWorkflowState(def.id))!;
-      if (mode === 'pause_all') {
-        out.push(await this.setWorkflowPower(def.id, 'pause', nowUtc));
-      } else if (st.enabled !== false) {
-        out.push(await this.setWorkflowPower(def.id, 'start', nowUtc));
-      } else {
-        out.push(st);
+    const campaign = await this.ensureInitialized(nowUtc);
+    const nowIso = nowUtc.toISOString();
+
+    if (mode === 'pause_all') {
+      campaign.systemPaused = true;
+      campaign.updatedAtUtc = nowIso;
+      await this.stateStore.saveCampaignState(campaign);
+
+      return await Promise.all(
+        WORKFLOW_REGISTRY.map((def) =>
+          this.setWorkflowPower(def.id, 'pause', nowUtc, { skipCampaignUpdate: true }),
+        ),
+      );
+    }
+
+    campaign.systemPaused = false;
+    campaign.updatedAtUtc = nowIso;
+    await this.stateStore.saveCampaignState(campaign);
+
+    const existingStates = await Promise.all(
+      WORKFLOW_REGISTRY.map(async (def) => (await this.stateStore.getWorkflowState(def.id))!),
+    );
+
+    // Self-heal if all 7 workflows had `enabled = false` from the v1.2.0 pause_all bug
+    const anyEnabled = existingStates.some((s) => s.enabled !== false);
+    if (!anyEnabled) {
+      for (const st of existingStates) {
+        st.enabled = true;
+        st.updatedAtUtc = nowIso;
+        await this.stateStore.saveWorkflowState(st);
       }
     }
-    return out;
+
+    return await Promise.all(
+      existingStates.map(async (st) => {
+        if (!anyEnabled || st.enabled !== false) {
+          return await this.setWorkflowPower(st.workflowId, 'start', nowUtc, {
+            dispatchTickOnStart: options?.dispatchTickOnStart,
+            skipCampaignUpdate: true,
+          });
+        }
+        return st;
+      }),
+    );
   }
 
   /**
@@ -445,11 +586,15 @@ export class CampaignOrchestrator {
   ): Promise<{ mode: 'remote-async' | 'local-sync'; detail: unknown }> {
     await this.ensureInitialized(nowUtc);
     const wfState = (await this.stateStore.getWorkflowState(workflowId))!;
-    if (wfState.status === 'PAUSED_MANUAL' || wfState.enabled === false) {
+    if (
+      wfState.status === 'PAUSED_MANUAL' ||
+      wfState.status === 'ERROR' ||
+      wfState.enabled === false
+    ) {
       await this.setWorkflowPower(workflowId, 'start', nowUtc);
     }
 
-    if (this.arm?.triggerFunctionAppTickAsync) {
+    if (this.canManageComputeApps() && this.arm?.triggerFunctionAppTickAsync) {
       const dispatch = await this.arm.triggerFunctionAppTickAsync(
         wfState.resourceGroupName,
         wfState.functionAppName,
@@ -480,26 +625,23 @@ export class CampaignOrchestrator {
     }
 
     if (campaignDay > campaign.targetDays) {
-      for (const def of WORKFLOW_REGISTRY) {
-        const wfState = await this.stateStore.getWorkflowState(def.id);
-        if (wfState && wfState.status !== 'COMPLETED_60_DAY_CAMPAIGN') {
-          if (this.arm) {
-            await this.arm.stopFunctionApp(
-              wfState.resourceGroupName,
-              wfState.functionAppName,
-            );
+      await Promise.all(
+        WORKFLOW_REGISTRY.map(async (def) => {
+          const wfState = await this.stateStore.getWorkflowState(def.id);
+          if (wfState && wfState.status !== 'COMPLETED_60_DAY_CAMPAIGN') {
+            wfState.status = 'COMPLETED_60_DAY_CAMPAIGN';
+            wfState.lastStoppedDateUtc = dateUtc;
+            wfState.updatedAtUtc = nowIso;
+            await this.stateStore.saveWorkflowState(wfState);
+            await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
           }
-          wfState.status = 'COMPLETED_60_DAY_CAMPAIGN';
-          wfState.lastStoppedDateUtc = dateUtc;
-          wfState.updatedAtUtc = nowIso;
-          await this.stateStore.saveWorkflowState(wfState);
-        }
-        const ledger =
-          (await this.stateStore.getDailyLedger(dateUtc, def.id)) ??
-          createEmptyDailyLedger(def.id, dateUtc);
-        ledger.status = 'COMPLETED_60_DAY_CAMPAIGN';
-        await this.stateStore.saveDailyLedger(ledger);
-      }
+          const ledger =
+            (await this.stateStore.getDailyLedger(dateUtc, def.id)) ??
+            createEmptyDailyLedger(def.id, dateUtc);
+          ledger.status = 'COMPLETED_60_DAY_CAMPAIGN';
+          await this.stateStore.saveDailyLedger(ledger);
+        }),
+      );
 
       campaign.currentDayNumber = campaign.targetDays;
       campaign.campaignCompleted = true;
@@ -517,25 +659,35 @@ export class CampaignOrchestrator {
     const isNewEvaluatedDay = campaign.lastEvaluatedDateUtc !== dateUtc;
     const rearmedWorkflows: WorkflowId[] = [];
 
+    // If Master System is manually paused (OFF), advance day counter & keep runners paused
+    if (campaign.systemPaused) {
+      if (isNewEvaluatedDay) {
+        campaign.lastEvaluatedDateUtc = dateUtc;
+      }
+      campaign.currentDayNumber = campaignDay;
+      campaign.updatedAtUtc = nowIso;
+      await this.stateStore.saveCampaignState(campaign);
+      return {
+        rearmedWorkflows: [],
+        campaignCompletedNow: false,
+        campaignDay,
+      };
+    }
+
     for (const def of WORKFLOW_REGISTRY) {
       const wfState = await this.stateStore.getWorkflowState(def.id);
       if (!wfState) continue;
 
-      // Respect manually paused / deselected workflows across day boundaries
+      // Respect manually paused or deselected workflows across day boundaries
       if (wfState.enabled === false || wfState.status === 'PAUSED_MANUAL') {
         continue;
       }
 
       if (
-        wfState.status === 'STOPPED_DAILY_BUDGET' &&
-        wfState.lastStoppedDateUtc !== dateUtc
+        (wfState.status === 'STOPPED_DAILY_BUDGET' &&
+          wfState.lastStoppedDateUtc !== dateUtc) ||
+        (isNewEvaluatedDay && wfState.status === 'ERROR')
       ) {
-        if (this.arm) {
-          await this.arm.startFunctionApp(
-            wfState.resourceGroupName,
-            wfState.functionAppName,
-          );
-        }
         wfState.status = 'ACTIVE';
         wfState.lastStartedDateUtc = dateUtc;
         wfState.consecutiveDaysActive += 1;
@@ -546,10 +698,13 @@ export class CampaignOrchestrator {
           (await this.stateStore.getDailyLedger(dateUtc, def.id)) ??
           createEmptyDailyLedger(def.id, dateUtc);
         ledger.status = 'ACTIVE';
-        ledger.recentActions.push(
-          `Re-armed at ${nowIso} for Campaign Day ${campaignDay}/${campaign.targetDays}.`,
-        );
+        delete ledger.lastError;
+        ledger.recentActions = [
+          ...ledger.recentActions,
+          `Re-armed at ${nowIso} for Campaign Day ${campaignDay}/${campaign.targetDays} (daily counter reset to $0.00).`,
+        ].slice(-12);
         await this.stateStore.saveDailyLedger(ledger);
+        await this.safeStartApp(wfState.resourceGroupName, wfState.functionAppName);
         rearmedWorkflows.push(def.id);
       } else if (isNewEvaluatedDay && wfState.status === 'ACTIVE') {
         wfState.consecutiveDaysActive += 1;
@@ -590,11 +745,12 @@ export class CampaignOrchestrator {
       createEmptyDailyLedger(workflowId, dateUtc);
 
     if (
+      campaign.systemPaused ||
       !bounds.enabled ||
       campaign.haltedByGlobalCap ||
       campaign.campaignCompleted ||
-      wfState.status !== 'ACTIVE' ||
-      ledger.status !== 'ACTIVE'
+      (wfState.status !== 'ACTIVE' && wfState.status !== 'ERROR') ||
+      (ledger.status !== 'ACTIVE' && ledger.status !== 'ERROR')
     ) {
       return {
         workflowId,
@@ -660,7 +816,7 @@ export class CampaignOrchestrator {
         },
       });
 
-      let totalItemsScanned = output.itemsScanned;
+      const totalItemsScanned = output.itemsScanned;
       let totalItemsOrganized = output.itemsOrganized;
       const totalBytesProcessed = output.bytesProcessed;
       const combinedSummaryActions = [...output.summaryActions];
@@ -677,7 +833,10 @@ export class CampaignOrchestrator {
         pricing: this.config.pricing,
         nowIsoUtc: nowIso,
       });
+      ledger.status = 'ACTIVE';
+      delete ledger.lastError;
 
+      wfState.status = 'ACTIVE';
       wfState.totalLifetimeRuns += 1;
       wfState.totalLifetimeItemsOrganized += output.itemsOrganized;
       wfState.totalLifetimeSpendUsd = Number(
@@ -685,7 +844,6 @@ export class CampaignOrchestrator {
       );
       wfState.updatedAtUtc = nowIso;
 
-      // Save ONLY this workflow's isolated rows (eliminating cross-worker campaign overwrite races)
       await this.stateStore.saveDailyLedger(ledger);
       await this.stateStore.saveWorkflowState(wfState);
 
@@ -846,15 +1004,40 @@ export class CampaignOrchestrator {
         postRunLedger: ledger,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      ledger.lastError = msg;
-      ledger.recentActions = [...ledger.recentActions, `ERROR: ${msg}`].slice(-12);
-      await this.stateStore.saveDailyLedger(ledger);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const conciseMsg = summarizeErrorMessage(rawMsg);
+
+      // Even if a mid-tick failure occurs, check whether spend ALREADY met today's target first!
+      const errCheck = evaluateDailyBudgetThresholds(
+        ledger,
+        bounds.softUsd,
+        bounds.capUsd,
+        bounds.floorUsd,
+      );
+      if (errCheck.shouldStop) {
+        await this.tripDailyCircuitBreaker(
+          wfState,
+          ledger,
+          errCheck.reason ?? 'Daily target reached',
+          new Date().toISOString(),
+        );
+      } else {
+        ledger.status = 'ERROR';
+        ledger.lastError = conciseMsg;
+        ledger.recentActions = [...ledger.recentActions, `ERROR: ${conciseMsg}`].slice(-12);
+        wfState.status = 'ERROR';
+        wfState.updatedAtUtc = new Date().toISOString();
+        await this.stateStore.saveDailyLedger(ledger);
+        await this.stateStore.saveWorkflowState(wfState);
+      }
       throw err;
     }
   }
 
-  public async enforceBudgets(nowUtc = new Date()): Promise<EnforcementSummary> {
+  public async enforceBudgets(
+    nowUtc = new Date(),
+    options?: { skipCostManagementApi?: boolean },
+  ): Promise<EnforcementSummary> {
     await this.rearmForNewUtcDay(nowUtc);
     const campaign = await this.ensureInitialized(nowUtc);
     const dateUtc = formatDateUtc(nowUtc);
@@ -868,7 +1051,7 @@ export class CampaignOrchestrator {
     let dailyRgCosts = new Map<string, number>();
     let lifetimeRgCosts = new Map<string, number>();
 
-    if (this.arm) {
+    if (this.arm && !options?.skipCostManagementApi) {
       try {
         dailyRgCosts = await this.arm.querySubscriptionCostByResourceGroupUsd(
           dayStartIso,
@@ -894,7 +1077,7 @@ export class CampaignOrchestrator {
     const workflowsActive: WorkflowId[] = [];
     const ledgerSnapshot: WorkflowDailyLedger[] = [];
 
-    // First update today's ledgers with any Azure Cost Management actuals
+    // Update today's ledgers with any Azure Cost Management actuals
     for (const def of WORKFLOW_REGISTRY) {
       const wfState = (await this.stateStore.getWorkflowState(def.id))!;
       const ledger =
@@ -974,13 +1157,18 @@ export class CampaignOrchestrator {
       }
 
       if (
+        campaign.systemPaused ||
         !bounds.enabled ||
         wfState.status === 'STOPPED_DAILY_BUDGET' ||
         wfState.status === 'HALTED_GLOBAL_CAP' ||
         wfState.status === 'COMPLETED_60_DAY_CAMPAIGN' ||
         wfState.status === 'PAUSED_MANUAL'
       ) {
-        ledger.status = !bounds.enabled ? 'PAUSED_MANUAL' : wfState.status;
+        ledger.status =
+          campaign.systemPaused || !bounds.enabled ? 'PAUSED_MANUAL' : wfState.status;
+        if (ledger.status !== 'ERROR') {
+          delete ledger.lastError;
+        }
         await this.stateStore.saveDailyLedger(ledger);
         workflowsAlreadyStopped.push(def.id);
         ledgerSnapshot.push(ledger);
@@ -1003,6 +1191,9 @@ export class CampaignOrchestrator {
         );
         workflowsStoppedNow.push(def.id);
       } else {
+        if (ledger.status !== 'ERROR') {
+          delete ledger.lastError;
+        }
         await this.stateStore.saveDailyLedger(ledger);
         workflowsActive.push(def.id);
       }
@@ -1025,8 +1216,13 @@ export class CampaignOrchestrator {
     };
   }
 
-  public async buildDailyStatusReport(nowUtc = new Date()): Promise<DailyStatusReport> {
-    const enforcement = await this.enforceBudgets(nowUtc);
+  public async buildDailyStatusReport(
+    nowUtc = new Date(),
+    options?: { syncCostApi?: boolean },
+  ): Promise<DailyStatusReport> {
+    const enforcement = await this.enforceBudgets(nowUtc, {
+      skipCostManagementApi: options?.syncCostApi === false,
+    });
     const campaign = (await this.stateStore.getCampaignState())!;
     const compiled = await this.compileAllTimeLedgerHistory();
     const workflowConfigs: WorkflowPersistentState[] = [];
@@ -1043,7 +1239,6 @@ export class CampaignOrchestrator {
       (workerDailySum + enforcement.controlPlaneDailySpendUsd).toFixed(6),
     );
 
-    // Project 60-day spend from enabled workflows' configured daily floor/target when Day 1 is still ramping
     const configuredDailyRunRate = workflowConfigs.reduce((acc, st) => {
       const b = this.resolveWorkflowBounds(st);
       return b.enabled ? acc + (b.floorUsd > 0 ? b.floorUsd : b.capUsd * 0.5) : acc;
@@ -1074,6 +1269,7 @@ export class CampaignOrchestrator {
       controlPlaneDailySpendUsd: enforcement.controlPlaneDailySpendUsd,
       totalDailySpendUsd,
       dryRunMode: this.config.dryRun,
+      systemPaused: Boolean(campaign.systemPaused),
       workflows: enforcement.ledgerSnapshot,
       workflowConfigs,
       dailyHistory: compiled.historyByDate,
@@ -1086,14 +1282,13 @@ export class CampaignOrchestrator {
     reason: string,
     nowIso: string,
   ): Promise<void> {
-    if (this.arm) {
-      await this.arm.stopFunctionApp(wfState.resourceGroupName, wfState.functionAppName);
-    }
+    // Persist circuit-breaker state FIRST so worker self-stop or transient ARM blips never lose state
     wfState.status = 'STOPPED_DAILY_BUDGET';
     wfState.lastStoppedDateUtc = ledger.dateUtc;
     wfState.updatedAtUtc = nowIso;
 
     ledger.status = 'STOPPED_DAILY_BUDGET';
+    delete ledger.lastError;
     ledger.budgetTrippedAtUtc = nowIso;
     ledger.budgetTripReason = reason;
     ledger.recentActions = [
@@ -1103,6 +1298,7 @@ export class CampaignOrchestrator {
 
     await this.stateStore.saveWorkflowState(wfState);
     await this.stateStore.saveDailyLedger(ledger);
+    await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
   }
 
   private async tripGlobalKillSwitch(
@@ -1115,28 +1311,26 @@ export class CampaignOrchestrator {
     campaign.updatedAtUtc = nowIso;
     await this.stateStore.saveCampaignState(campaign);
 
-    for (const def of WORKFLOW_REGISTRY) {
-      const wfState = await this.stateStore.getWorkflowState(def.id);
-      if (wfState) {
-        if (this.arm) {
-          await this.arm.stopFunctionApp(
-            wfState.resourceGroupName,
-            wfState.functionAppName,
-          );
+    await Promise.all(
+      WORKFLOW_REGISTRY.map(async (def) => {
+        const wfState = await this.stateStore.getWorkflowState(def.id);
+        if (wfState) {
+          wfState.status = 'HALTED_GLOBAL_CAP';
+          wfState.lastStoppedDateUtc = dateUtc;
+          wfState.updatedAtUtc = nowIso;
+          await this.stateStore.saveWorkflowState(wfState);
+          await this.safeStopApp(wfState.resourceGroupName, wfState.functionAppName);
         }
-        wfState.status = 'HALTED_GLOBAL_CAP';
-        wfState.lastStoppedDateUtc = dateUtc;
-        wfState.updatedAtUtc = nowIso;
-        await this.stateStore.saveWorkflowState(wfState);
-      }
 
-      const ledger =
-        (await this.stateStore.getDailyLedger(dateUtc, def.id)) ??
-        createEmptyDailyLedger(def.id, dateUtc);
-      ledger.status = 'HALTED_GLOBAL_CAP';
-      ledger.budgetTrippedAtUtc = nowIso;
-      ledger.budgetTripReason = reason;
-      await this.stateStore.saveDailyLedger(ledger);
-    }
+        const ledger =
+          (await this.stateStore.getDailyLedger(dateUtc, def.id)) ??
+          createEmptyDailyLedger(def.id, dateUtc);
+        ledger.status = 'HALTED_GLOBAL_CAP';
+        delete ledger.lastError;
+        ledger.budgetTrippedAtUtc = nowIso;
+        ledger.budgetTripReason = reason;
+        await this.stateStore.saveDailyLedger(ledger);
+      }),
+    );
   }
 }

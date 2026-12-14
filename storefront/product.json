@@ -1,11 +1,18 @@
 {
   "slug": "azurereupper",
   "name": "AzureReUpper",
-  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with free-floating Tactical FinOps HUD & per-workflow $1.03-$1.10/day controls.",
-  "version": "1.2.0",
+  "tagline": "Autonomous 60-day multi-workflow Azure & AI hygiene orchestrator with Win PC, macOS, Android & iOS Control Deck, color-coded status outlines, and high-contrast [$1.03, $1.10]/day controls.",
+  "version": "1.3.1",
   "category": "Cloud FinOps & Autonomous Infrastructure",
   "license": "MIT",
   "pricingTier": "Open Source (Free)",
+  "platforms": [
+    "Azure Functions (Backend)",
+    "Windows PC (.exe & Launcher)",
+    "macOS (.dmg, .app & .command)",
+    "Android (.apk & Installable PWA)",
+    "iOS (Standalone WebApp & Xcode Project)"
+  ],
   "distributionChannels": {
     "officialStorefront": true,
     "mainWebsiteLanding": false,
@@ -14,13 +21,14 @@
   "repositoryUrl": "https://github.com/49Caliber-Labs/AzureReUpper",
   "releaseUrl": "https://github.com/49Caliber-Labs/AzureReUpper/releases/latest",
   "highlights": [
+    "Cross-platform FinOps Control Deck & Floating HUD for Windows PC, macOS, Android, and iOS",
+    "Instant visual status outlines (Green = Active, Red = Stopped, Yellow/Orange = Error) and high-contrast daily USD spend plates",
     "7 isolated Azure Resource Groups, Flex Consumption (FC1) Function Apps, and dedicated per-RG Azure AI Foundry meters",
-    "Active [$1.03 floor, $1.10 hard cap] daily FinOps pacer with exact Azure Retail token rates and 15-minute Cost Management reconciliation",
-    "Automatic 00:05 UTC daily re-arming across 60 continuous days with a hard <$500 ($480) global campaign ceiling",
-    "Zero-password Azure Communication Services daily HTML email reports, Discord/Slack/Teams webhooks, and ops.sh Cloud Shell console"
+    "Active [$1.03 floor, $1.10 hard cap] daily FinOps pacer with 00:05 UTC daily re-arming and hard $480 (<$500) 60-day ceiling"
   ],
   "systemRequirements": [
     "Node.js >= 20.0.0",
-    "Azure Subscription (Zero-install Cloud Shell & Bicep deployment included)"
+    "Azure Subscription (Zero-install Cloud Shell & Bicep deployment included)",
+    "Client OS: Windows 10/11, macOS 12+, Android 10+, or iOS/iPadOS 15+"
   ]
 }

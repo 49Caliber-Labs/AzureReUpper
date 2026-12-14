@@ -1,0 +1,14 @@
+{
+  "appId": "com.caliber49.azurereupper",
+  "appName": "AzureReUpper",
+  "webDir": "www",
+  "backgroundColor": "#020617",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}

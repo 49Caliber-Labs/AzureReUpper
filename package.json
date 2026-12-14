@@ -1,7 +1,7 @@
 {
   "name": "azurereupper",
-  "version": "1.2.0",
-  "description": "Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with per-workflow $1/day circuit breakers, dual-gate cost enforcement, and multi-channel daily telemetry reporting.",
+  "version": "1.3.1",
+  "description": "Autonomous 60-day multi-workflow Azure & Azure AI hygiene orchestrator with color-coded Win/Mac/Android/iOS FinOps Control Deck, high-contrast daily spend meters, and [$1.03, $1.10]/day circuit breakers.",
   "license": "MIT",
   "author": "49Caliber Labs",
   "repository": {
@@ -21,9 +21,12 @@
   "files": [
     "dist",
     "infra",
+    "clients",
     "storefront",
     "Launch-AzureReUpper-HUD.ps1",
     "Launch-AzureReUpper-HUD.cmd",
+    "Launch-AzureReUpper-HUD.command",
+    "SETUP_AND_RUN.md",
     "host.json",
     "README.md",
     "LICENSE"
@@ -32,11 +35,22 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build:ts": "tsc -p tsconfig.json",
+    "build:client": "node dist/cli/buildClientAssets.js",
+    "build": "npm run build:ts && npm run build:client",
+    "build:desktop:win": "npm run build && npm --prefix clients/desktop install && npm --prefix clients/desktop run dist:win",
+    "build:desktop:mac": "npm run build && npm --prefix clients/desktop install && npm --prefix clients/desktop run dist:mac",
+    "build:macos:app": "npm run build && bash infra/scripts/build-macos-app.sh",
+    "build:mobile:init": "npm run build && npm --prefix clients/mobile install && npm --prefix clients/mobile run init-platforms",
+    "build:mobile:sync": "npm run build && npm --prefix clients/mobile run sync",
     "typecheck": "tsc --noEmit",
     "test": "node --test dist/tests/*.test.js",
     "verify": "npm run build && npm test",
+    "app": "npm --prefix clients/desktop start",
     "start": "node dist/cli/azurereupper.js dashboard",
+    "start:app": "npm --prefix clients/desktop start",
+    "start:hud": "powershell -NoProfile -ExecutionPolicy Bypass -File ./Launch-AzureReUpper-HUD.ps1",
+    "start:local": "node dist/cli/azurereupper.js dashboard --local-ledger",
     "enforce": "node dist/cli/azurereupper.js enforce",
     "report": "node dist/cli/azurereupper.js report",
     "run:all": "node dist/cli/azurereupper.js run --workflow all"
@@ -62,6 +76,7 @@
     "azure-functions",
     "bicep",
     "resource-hygiene",
+    "cross-platform",
     "49caliber-labs"
   ]
 }

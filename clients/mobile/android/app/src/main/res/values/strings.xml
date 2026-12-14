@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AzureReUpper</string>
+    <string name="title_activity_main">AzureReUpper</string>
+    <string name="package_name">com.caliber49.azurereupper</string>
+    <string name="custom_url_scheme">com.caliber49.azurereupper</string>
+</resources>

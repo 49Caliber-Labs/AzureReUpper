@@ -6,7 +6,24 @@ import {
   type WorkflowIntensityProfile,
 } from '../types/domain.js';
 import { resolveWorkflowHandler } from '../workflows/index.js';
+import {
+  renderAppIconPng,
+  renderAppIconSvg,
+  renderServiceWorkerJs,
+  renderWebManifestJson,
+} from './pwaAssets.js';
 import { renderControlDeckHtml } from './uiTemplate.js';
+
+const ICON_180 = renderAppIconPng(180);
+const ICON_192 = renderAppIconPng(192);
+const ICON_512 = renderAppIconPng(512);
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-functions-key',
+  'Access-Control-Max-Age': '86400',
+};
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -18,6 +35,15 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+function writeJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    ...CORS_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(payload));
+}
+
 export function createDashboardServer(bundle: RuntimeBundle): http.Server {
   return http.createServer(async (req, res) => {
     try {
@@ -25,9 +51,78 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
       const urlObj = new URL(req.url ?? '/', 'http://localhost');
       const pathname = urlObj.pathname;
 
-      if (method === 'GET' && (pathname === '/' || pathname === '/api/hud')) {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (method === 'OPTIONS') {
+        res.writeHead(204, CORS_HEADERS);
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/' || pathname === '/api/hud' || pathname === '/api/hud/')) {
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
         res.end(renderControlDeckHtml());
+        return;
+      }
+
+      if (
+        method === 'GET' &&
+        (pathname === '/manifest.webmanifest' || pathname === '/api/hud/manifest.webmanifest')
+      ) {
+        const basePath = pathname.startsWith('/api/hud') ? '/api/hud' : '/';
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+        });
+        res.end(renderWebManifestJson(basePath === '/' ? '' : basePath));
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/sw.js' || pathname === '/api/hud/sw.js')) {
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Service-Worker-Allowed': '/',
+        });
+        res.end(renderServiceWorkerJs());
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/icon.svg' || pathname === '/api/hud/icon.svg')) {
+        res.writeHead(200, {
+          ...CORS_HEADERS,
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+        });
+        res.end(renderAppIconSvg());
+        return;
+      }
+
+      if (
+        method === 'GET' &&
+        (pathname === '/icon-192.png' || pathname === '/api/hud/icon-192.png')
+      ) {
+        res.writeHead(200, { ...CORS_HEADERS, 'Content-Type': 'image/png' });
+        res.end(ICON_192);
+        return;
+      }
+
+      if (
+        method === 'GET' &&
+        (pathname === '/icon-512.png' || pathname === '/api/hud/icon-512.png')
+      ) {
+        res.writeHead(200, { ...CORS_HEADERS, 'Content-Type': 'image/png' });
+        res.end(ICON_512);
+        return;
+      }
+
+      if (
+        method === 'GET' &&
+        (pathname === '/apple-touch-icon.png' || pathname === '/api/hud/apple-touch-icon.png')
+      ) {
+        res.writeHead(200, { ...CORS_HEADERS, 'Content-Type': 'image/png' });
+        res.end(ICON_180);
         return;
       }
 
@@ -36,15 +131,13 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
         const auth = req.headers['authorization'] ?? '';
         const fnKey = req.headers['x-functions-key'] ?? '';
         if (auth !== `Bearer ${configuredToken}` && fnKey !== configuredToken) {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          writeJson(res, 401, { error: 'Unauthorized' });
           return;
         }
       }
 
       if (method === 'GET' && pathname === '/api/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, storageMode: bundle.storageMode }));
+        writeJson(res, 200, { ok: true, storageMode: bundle.storageMode });
         return;
       }
 
@@ -52,17 +145,17 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
         method === 'GET' &&
         (pathname === '/api/status' || pathname === '/api/control/status')
       ) {
-        const report = await bundle.orchestrator.buildDailyStatusReport();
+        const syncCostApi = urlObj.searchParams.get('sync') === '1';
+        const report = await bundle.orchestrator.buildDailyStatusReport(new Date(), {
+          syncCostApi,
+        });
         const markdown = renderDailyReportMarkdown(report);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            storageMode: bundle.storageMode,
-            registry: WORKFLOW_REGISTRY,
-            report,
-            markdown,
-          }),
-        );
+        writeJson(res, 200, {
+          storageMode: bundle.storageMode,
+          registry: WORKFLOW_REGISTRY,
+          report,
+          markdown,
+        });
         return;
       }
 
@@ -71,8 +164,7 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
         (pathname === '/api/enforce' || pathname === '/api/control/enforce')
       ) {
         const summary = await bundle.orchestrator.enforceBudgets();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(summary));
+        writeJson(res, 200, summary);
         return;
       }
 
@@ -81,8 +173,7 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
         (pathname === '/api/rearm' || pathname === '/api/control/rearm')
       ) {
         const rearm = await bundle.orchestrator.rearmForNewUtcDay();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(rearm));
+        writeJson(res, 200, rearm);
         return;
       }
 
@@ -92,31 +183,40 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
       ) {
         const report = await bundle.orchestrator.buildDailyStatusReport();
         const outcome = await bundle.reporter.dispatch(report);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ report, outcome }));
+        writeJson(res, 200, { report, outcome });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/control/power-all') {
         const body = await readJsonBody(req);
         const mode = body['mode'] === 'pause_all' ? 'pause_all' : 'start_selected';
-        const states = await bundle.orchestrator.setAllWorkflowsPower(mode);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, mode, states }));
+        const states = await bundle.orchestrator.setAllWorkflowsPower(mode, new Date(), {
+          dispatchTickOnStart: mode === 'start_selected',
+        });
+        writeJson(res, 200, { ok: true, mode, states });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/control/boost-all') {
+        const campaign = await bundle.stateStore.getCampaignState();
+        if (campaign?.systemPaused) {
+          await bundle.orchestrator.setAllWorkflowsPower('start_selected');
+        }
         const states = await bundle.stateStore.listWorkflowStates();
         const activeIds = WORKFLOW_REGISTRY.map((w) => w.id).filter((id) => {
           const st = states.find((s) => s.workflowId === id);
-          return !st || (st.enabled !== false && st.status === 'ACTIVE');
+          return (
+            !st ||
+            (st.enabled !== false &&
+              (st.status === 'ACTIVE' ||
+                st.status === 'ERROR' ||
+                st.status === 'PAUSED_MANUAL'))
+          );
         });
         await Promise.all(
           activeIds.map((id) => bundle.orchestrator.triggerWorkflowTick(id)),
         );
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, triggeredCount: activeIds.length, activeIds }));
+        writeJson(res, 200, { ok: true, triggeredCount: activeIds.length, activeIds });
         return;
       }
 
@@ -135,9 +235,10 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
           const updated = await bundle.orchestrator.setWorkflowPower(
             handler.workflowId,
             act,
+            new Date(),
+            { dispatchTickOnStart: act === 'start' },
           );
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(updated));
+          writeJson(res, 200, updated);
           return;
         }
 
@@ -161,8 +262,7 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
                   : undefined,
             },
           );
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(updated));
+          writeJson(res, 200, updated);
           return;
         }
 
@@ -170,8 +270,7 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
           const triggered = await bundle.orchestrator.triggerWorkflowTick(
             handler.workflowId,
           );
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(triggered));
+          writeJson(res, 200, triggered);
           return;
         }
       }
@@ -180,17 +279,14 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
         const wfParam = decodeURIComponent(pathname.slice('/api/run/'.length));
         const handler = resolveWorkflowHandler(wfParam);
         const result = await bundle.orchestrator.runWorkflow(handler.workflowId);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        writeJson(res, 200, result);
         return;
       }
 
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not Found' }));
+      writeJson(res, 404, { error: 'Not Found' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: message }));
+      writeJson(res, 500, { error: message });
     }
   });
 }

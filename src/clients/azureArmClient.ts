@@ -216,6 +216,15 @@ export class AzureArmClient implements ArmControlClient {
 
     if (state.toLowerCase() !== 'running') {
       await this.startFunctionApp(resourceGroup, functionAppName);
+      for (let check = 0; check < 4; check++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+        const polled = await this.getFunctionAppState(resourceGroup, functionAppName).catch(
+          () => 'Unknown',
+        );
+        if (polled.toLowerCase() === 'running') {
+          break;
+        }
+      }
     }
 
     const keysUrl = `${ARM_BASE}/subscriptions/${encodeURIComponent(this.subscriptionId)}/resourceGroups/${encodeURIComponent(resourceGroup)}/providers/Microsoft.Web/sites/${encodeURIComponent(functionAppName)}/host/default/listkeys?api-version=2023-12-01`;
@@ -232,11 +241,25 @@ export class AzureArmClient implements ArmControlClient {
       keysRes.data.masterKey ?? keysRes.data.functionKeys?.['default'] ?? '';
     const tickUrl = `https://${host}/api/tick?code=${encodeURIComponent(key)}`;
 
-    // Fire-and-forget dispatch: wait up to 1.8s so request is flushed onto wire while worker executes multi-pass batch
-    const dispatchPromise = fetch(tickUrl, { method: 'POST' }).catch(() => undefined);
+    // Fire-and-forget dispatch with cold-start retry if host briefly returns 403/502/503 right after waking
+    const dispatchWithWarmupRetry = async (): Promise<void> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const resp = await fetch(tickUrl, { method: 'POST' });
+          if (resp.status !== 403 && resp.status !== 502 && resp.status !== 503) {
+            return;
+          }
+        } catch {
+          // Ignore transient socket error during cold-start
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+      }
+    };
+
+    const dispatchPromise = dispatchWithWarmupRetry();
     await Promise.race([
       dispatchPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, 1800)),
+      new Promise<void>((resolve) => setTimeout(resolve, 2200)),
     ]);
 
     return { dispatched: true, host };

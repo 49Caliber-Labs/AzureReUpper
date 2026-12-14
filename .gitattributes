@@ -1,4 +1,6 @@
 * text=auto eol=lf
 *.sh text eol=lf
+*.command text eol=lf
+**/gradlew text eol=lf
 *.bicep text eol=lf
 *.ps1 text eol=crlf

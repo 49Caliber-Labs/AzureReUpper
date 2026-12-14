@@ -573,6 +573,31 @@ test('Multi-channel DailyReportDispatcher formats Discord webhook + persists rep
       assert.equal(hudRes.status, 200);
       const hudHtml = await hudRes.text();
       assert.ok(hudHtml.includes('Tactical FinOps Control Deck'));
+      assert.ok(hudHtml.includes('state-active'));
+      assert.ok(hudHtml.includes('state-stopped'));
+      assert.ok(hudHtml.includes('state-error'));
+      assert.ok(hudHtml.includes('daily-usd-plate'));
+      assert.ok(hudHtml.includes('kpi-daily-hc'));
+
+      // Verify CORS preflight and PWA manifest/icon endpoints
+      const corsRes = await fetch(`http://127.0.0.1:${addr.port}/api/control/status`, {
+        method: 'OPTIONS',
+      });
+      assert.equal(corsRes.status, 204);
+      assert.equal(corsRes.headers.get('access-control-allow-origin'), '*');
+
+      const manifestRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/hud/manifest.webmanifest`,
+      );
+      assert.equal(manifestRes.status, 200);
+      const manifestJson = (await manifestRes.json()) as { display: string };
+      assert.equal(manifestJson.display, 'standalone');
+
+      const iconRes = await fetch(`http://127.0.0.1:${addr.port}/api/hud/icon-192.png`);
+      assert.equal(iconRes.status, 200);
+      const iconBytes = Buffer.from(await iconRes.arrayBuffer());
+      assert.equal(iconBytes[0], 0x89);
+      assert.equal(iconBytes[1], 0x50); // PNG magic header
 
       const policyRes = await fetch(
         `http://127.0.0.1:${addr.port}/api/control/workflow/wf02/policy`,
@@ -668,6 +693,171 @@ test('Multi-day compiled spend persists permanently across UTC midnight rollover
       expectedSum,
     );
     assert.equal(afterDay2Report.dailyHistory?.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Workflow transitions to ERROR state on transient failure and recovers to ACTIVE on clean retry', async () => {
+  const tmpDir = makeTempStateDir();
+  try {
+    const config = loadConfig({
+      AZUREREUPPER_RESOURCE_PREFIX: 'reup',
+      AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '0',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+      AZUREREUPPER_DRY_RUN: 'false',
+    });
+
+    const stateStore = new FileBackedStateStore(tmpDir);
+    let failNextScan = true;
+    const flakyArm = new FakeArmControl();
+    flakyArm.queryOrphanedResources = async () => {
+      if (failNextScan) {
+        throw new Error('Simulated Resource Graph 503 Unavailable');
+      }
+      return [];
+    };
+
+    const orchestrator = new CampaignOrchestrator({
+      config,
+      stateStore,
+      arm: flakyArm,
+    });
+
+    await assert.rejects(
+      () =>
+        orchestrator.runWorkflow(
+          'wf04-orphan-resource-janitor',
+          new Date('2026-12-12T10:00:00Z'),
+        ),
+      /Simulated Resource Graph 503 Unavailable/,
+    );
+
+    const errReport = await orchestrator.buildDailyStatusReport(
+      new Date('2026-12-12T10:01:00Z'),
+    );
+    const wfErr = errReport.workflows.find(
+      (w) => w.workflowId === 'wf04-orphan-resource-janitor',
+    );
+    assert.equal(wfErr?.status, 'ERROR');
+    assert.match(wfErr?.lastError ?? '', /503 Unavailable/);
+
+    // Now allow next tick to succeed and verify status returns to ACTIVE and lastError clears
+    failNextScan = false;
+    const recovered = await orchestrator.runWorkflow(
+      'wf04-orphan-resource-janitor',
+      new Date('2026-12-12T10:05:00Z'),
+    );
+    assert.equal(recovered.postRunLedger.status, 'ACTIVE');
+    assert.equal(recovered.postRunLedger.lastError, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Master System OFF (pause_all) preserves Include-in-60d selection, turns back ON cleanly, and self-heals legacy all-disabled state', async () => {
+  const tmpDir = makeTempStateDir();
+  try {
+    const config = loadConfig({
+      AZUREREUPPER_RESOURCE_PREFIX: 'reup',
+      AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '1.03',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+    });
+
+    const stateStore = new FileBackedStateStore(tmpDir);
+    const arm = new FakeArmControl();
+    const orchestrator = new CampaignOrchestrator({ config, stateStore, arm });
+
+    // User excludes WF07 explicitly, leaves WF01..WF06 included
+    await orchestrator.updateWorkflowPolicy(
+      'wf07-security-posture-auditor',
+      { enabled: false },
+      new Date('2026-12-12T08:00:00Z'),
+    );
+
+    // Turn System OFF (pause_all) -> all 7 workflows pause, WF01..WF06 keep enabled=true
+    const pausedStates = await orchestrator.setAllWorkflowsPower(
+      'pause_all',
+      new Date('2026-12-12T08:05:00Z'),
+    );
+    assert.ok(pausedStates.every((s) => s.status === 'PAUSED_MANUAL'));
+    const wf01Paused = await stateStore.getWorkflowState('wf01-blob-tier-organizer');
+    const wf07Paused = await stateStore.getWorkflowState('wf07-security-posture-auditor');
+    assert.equal(wf01Paused?.enabled, true);
+    assert.equal(wf07Paused?.enabled, false);
+
+    // Opening status report while System OFF must NOT auto-start paused workflows
+    const offReport = await orchestrator.buildDailyStatusReport(
+      new Date('2026-12-12T08:10:00Z'),
+      { syncCostApi: false },
+    );
+    assert.equal(offReport.systemPaused, true);
+    assert.ok(offReport.workflows.every((w) => w.status === 'PAUSED_MANUAL'));
+
+    // Turn System ON (start_selected) -> WF01..WF06 come right back ACTIVE, WF07 stays excluded
+    arm.startedApps.length = 0;
+    const resumedStates = await orchestrator.setAllWorkflowsPower(
+      'start_selected',
+      new Date('2026-12-12T08:15:00Z'),
+    );
+    const activeAfterResume = resumedStates.filter((s) => s.status === 'ACTIVE');
+    assert.equal(activeAfterResume.length, 6);
+    assert.equal(arm.startedApps.length, 6);
+
+    // Simulate legacy v1.2.0 bug where all 7 workflows had enabled=false, then click Turn System ON
+    for (const def of WORKFLOW_REGISTRY) {
+      const st = (await stateStore.getWorkflowState(def.id))!;
+      st.enabled = false;
+      st.status = 'PAUSED_MANUAL';
+      await stateStore.saveWorkflowState(st);
+    }
+    const healedStates = await orchestrator.setAllWorkflowsPower(
+      'start_selected',
+      new Date('2026-12-12T08:20:00Z'),
+    );
+    assert.equal(healedStates.filter((s) => s.status === 'ACTIVE').length, 7);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Worker role persists STOPPED_DAILY_BUDGET without throwing ARM 403 on self-stop', async () => {
+  const tmpDir = makeTempStateDir();
+  try {
+    const workerConfig = loadConfig({
+      AZUREREUPPER_ROLE: 'worker',
+      AZUREREUPPER_RESOURCE_PREFIX: 'reup',
+      AZUREREUPPER_CAMPAIGN_START_DATE: '2026-12-12',
+      AZUREREUPPER_DAILY_TARGET_FLOOR_USD: '1.03',
+      AZUREREUPPER_DAILY_HARD_LIMIT_USD: '1.10',
+      AZUREREUPPER_DRY_RUN: 'false',
+    });
+
+    const stateStore = new FileBackedStateStore(tmpDir);
+    const storage = new InMemoryBlobWorkspace();
+    const forbiddenArm = new FakeArmControl();
+    forbiddenArm.stopFunctionApp = async () => {
+      throw new Error('HTTP 403 Forbidden: Worker lacks Website Contributor');
+    };
+    const ai = new DeterministicAiClient();
+
+    const workerOrchestrator = new CampaignOrchestrator({
+      config: workerConfig,
+      stateStore,
+      arm: forbiddenArm,
+      storage,
+      ai,
+    });
+
+    const res = await workerOrchestrator.runWorkflow(
+      'wf01-blob-tier-organizer',
+      new Date('2026-12-12T15:00:00Z'),
+    );
+    assert.equal(res.postRunLedger.status, 'STOPPED_DAILY_BUDGET');
+    assert.equal(res.postRunLedger.lastError, undefined);
+    assert.ok(res.postRunLedger.effectiveSpendUsd >= 1.03);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

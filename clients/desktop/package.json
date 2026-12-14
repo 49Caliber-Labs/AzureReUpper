@@ -1,0 +1,58 @@
+{
+  "name": "azurereupper-desktop",
+  "version": "1.3.1",
+  "description": "AzureReUpper Standalone Desktop Client for Windows PC & macOS",
+  "author": "49Caliber Labs",
+  "license": "MIT",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "sync-ui": "node sync-ui.cjs",
+    "start": "npm run sync-ui && electron .",
+    "dist:win": "npm run sync-ui && electron-builder --win portable nsis --x64",
+    "dist:mac": "npm run sync-ui && electron-builder --mac dmg zip --universal"
+  },
+  "build": {
+    "appId": "com.caliber49.azurereupper.desktop",
+    "productName": "AzureReUpper",
+    "npmRebuild": false,
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "app/**/*"
+    ],
+    "directories": {
+      "output": "../../dist/desktop"
+    },
+    "win": {
+      "icon": "app/icon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-Windows-${arch}-Portable.${ext}"
+    },
+    "nsis": {
+      "artifactName": "${productName}-${version}-Windows-${arch}-Setup.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    },
+    "mac": {
+      "icon": "app/icon-1024.png",
+      "category": "public.app-category.developer-tools",
+      "artifactName": "${productName}-${version}-macOS-${arch}.${ext}",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  }
+}

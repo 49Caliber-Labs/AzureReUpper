@@ -1,4 +1,10 @@
 import { app, type HttpRequest, type HttpResponseInit, type InvocationContext, type Timer } from '@azure/functions';
+import {
+  renderAppIconPng,
+  renderAppIconSvg,
+  renderServiceWorkerJs,
+  renderWebManifestJson,
+} from '../dashboard/pwaAssets.js';
 import { renderControlDeckHtml } from '../dashboard/uiTemplate.js';
 import { renderDailyReportMarkdown } from '../reporting/dailyReporter.js';
 import { createRuntimeBundle } from '../runtime/bootstrap.js';
@@ -7,6 +13,28 @@ import {
   type WorkflowIntensityProfile,
 } from '../types/domain.js';
 import { resolveWorkflowHandler } from '../workflows/index.js';
+
+const ICON_180 = renderAppIconPng(180);
+const ICON_192 = renderAppIconPng(192);
+const ICON_512 = renderAppIconPng(512);
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-functions-key',
+  'Access-Control-Max-Age': '86400',
+};
+
+function corsJson(status: number, body: unknown): HttpResponseInit {
+  return {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'Cache-Control': 'no-store',
+    },
+    jsonBody: body,
+  };
+}
 
 export function registerAzureFunctionsHost(): void {
   const role = (process.env['AZUREREUPPER_ROLE'] ?? 'controller').toLowerCase();
@@ -38,10 +66,7 @@ export function registerAzureFunctionsHost(): void {
         context.log(
           `[${definition.id}] On-demand tick complete: effectiveSpend=$${result.postRunLedger.effectiveSpendUsd.toFixed(4)}`,
         );
-        return {
-          status: 200,
-          jsonBody: result,
-        };
+        return corsJson(200, result);
       },
     });
 
@@ -49,14 +74,12 @@ export function registerAzureFunctionsHost(): void {
       methods: ['GET'],
       authLevel: 'function',
       route: 'health',
-      handler: async (): Promise<HttpResponseInit> => ({
-        status: 200,
-        jsonBody: {
+      handler: async (): Promise<HttpResponseInit> =>
+        corsJson(200, {
           role: 'worker',
           workflowId: definition.id,
           schedule: definition.scheduleCron,
-        },
-      }),
+        }),
     });
 
     return;
@@ -100,19 +123,90 @@ export function registerAzureFunctionsHost(): void {
     },
   });
 
-  // Static HTML Shell for the Tactical FinOps Control Deck & Compact Floating HUD
-  // (All data & mutation routes below require the Function Master Key via x-functions-key)
+  // Static HTML Shell & Installable PWA Assets (/api/hud and /api/hud/{asset})
   app.http('controller-hud-ui', {
-    methods: ['GET'],
+    methods: ['GET', 'OPTIONS'],
     authLevel: 'anonymous',
-    route: 'hud',
+    route: 'hud/{asset?}',
+    handler: async (req: HttpRequest): Promise<HttpResponseInit> => {
+      if (req.method === 'OPTIONS') {
+        return { status: 204, headers: CORS_HEADERS };
+      }
+
+      const asset = (req.params['asset'] ?? '').toLowerCase();
+      if (asset === 'manifest.webmanifest') {
+        return {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/manifest+json; charset=utf-8',
+          },
+          body: renderWebManifestJson('/api/hud'),
+        };
+      }
+      if (asset === 'sw.js') {
+        return {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Service-Worker-Allowed': '/api/',
+          },
+          body: renderServiceWorkerJs(),
+        };
+      }
+      if (asset === 'icon.svg') {
+        return {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            'Content-Type': 'image/svg+xml; charset=utf-8',
+          },
+          body: renderAppIconSvg(),
+        };
+      }
+      if (asset === 'icon-192.png') {
+        return {
+          status: 200,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'image/png' },
+          body: ICON_192,
+        };
+      }
+      if (asset === 'icon-512.png') {
+        return {
+          status: 200,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'image/png' },
+          body: ICON_512,
+        };
+      }
+      if (asset === 'apple-touch-icon.png') {
+        return {
+          status: 200,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'image/png' },
+          body: ICON_180,
+        };
+      }
+
+      return {
+        status: 200,
+        headers: {
+          ...CORS_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+        body: renderControlDeckHtml(),
+      };
+    },
+  });
+
+  // Unauthenticated CORS preflight handler for /api/control/* so native Desktop & Mobile WebViews pass preflight before sending x-functions-key
+  app.http('controller-status-cors-preflight', {
+    methods: ['OPTIONS'],
+    authLevel: 'anonymous',
+    route: 'control/{action?}/{target?}/{subaction?}',
     handler: async (): Promise<HttpResponseInit> => ({
-      status: 200,
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-      },
-      body: renderControlDeckHtml(),
+      status: 204,
+      headers: CORS_HEADERS,
     }),
   });
 
@@ -129,33 +223,33 @@ export function registerAzureFunctionsHost(): void {
         const subaction = (req.params['subaction'] ?? '').toLowerCase();
 
         if (req.method === 'GET' && action === 'status') {
-          const report = await bundle.orchestrator.buildDailyStatusReport();
+          const syncCostApi = req.query.get('sync') === '1';
+          const report = await bundle.orchestrator.buildDailyStatusReport(new Date(), {
+            syncCostApi,
+          });
           const markdown = renderDailyReportMarkdown(report);
-          return {
-            status: 200,
-            jsonBody: {
-              storageMode: bundle.storageMode,
-              registry: WORKFLOW_REGISTRY,
-              report,
-              markdown,
-            },
-          };
+          return corsJson(200, {
+            storageMode: bundle.storageMode,
+            registry: WORKFLOW_REGISTRY,
+            report,
+            markdown,
+          });
         }
 
         if (req.method === 'POST' && action === 'enforce') {
           const summary = await bundle.orchestrator.enforceBudgets();
-          return { status: 200, jsonBody: summary };
+          return corsJson(200, summary);
         }
 
         if (req.method === 'POST' && action === 'rearm') {
           const rearm = await bundle.orchestrator.rearmForNewUtcDay();
-          return { status: 200, jsonBody: rearm };
+          return corsJson(200, rearm);
         }
 
         if (req.method === 'POST' && action === 'report') {
           const report = await bundle.orchestrator.buildDailyStatusReport();
           const outcome = await bundle.reporter.dispatch(report);
-          return { status: 200, jsonBody: { report, outcome } };
+          return corsJson(200, { report, outcome });
         }
 
         if (req.method === 'POST' && action === 'power-all') {
@@ -165,23 +259,38 @@ export function registerAzureFunctionsHost(): void {
           >;
           const mode =
             body['mode'] === 'pause_all' ? 'pause_all' : 'start_selected';
-          const states = await bundle.orchestrator.setAllWorkflowsPower(mode);
-          return { status: 200, jsonBody: { ok: true, mode, states } };
+          const states = await bundle.orchestrator.setAllWorkflowsPower(
+            mode,
+            new Date(),
+            { dispatchTickOnStart: mode === 'start_selected' },
+          );
+          return corsJson(200, { ok: true, mode, states });
         }
 
         if (req.method === 'POST' && action === 'boost-all') {
+          const campaign = await bundle.stateStore.getCampaignState();
+          if (campaign?.systemPaused) {
+            await bundle.orchestrator.setAllWorkflowsPower('start_selected');
+          }
           const states = await bundle.stateStore.listWorkflowStates();
           const activeIds = WORKFLOW_REGISTRY.map((w) => w.id).filter((id) => {
             const st = states.find((s) => s.workflowId === id);
-            return !st || (st.enabled !== false && st.status === 'ACTIVE');
+            return (
+              !st ||
+              (st.enabled !== false &&
+                (st.status === 'ACTIVE' ||
+                  st.status === 'ERROR' ||
+                  st.status === 'PAUSED_MANUAL'))
+            );
           });
           await Promise.all(
             activeIds.map((id) => bundle.orchestrator.triggerWorkflowTick(id)),
           );
-          return {
-            status: 200,
-            jsonBody: { ok: true, triggeredCount: activeIds.length, activeIds },
-          };
+          return corsJson(200, {
+            ok: true,
+            triggeredCount: activeIds.length,
+            activeIds,
+          });
         }
 
         if (req.method === 'POST' && action === 'workflow' && target) {
@@ -198,8 +307,10 @@ export function registerAzureFunctionsHost(): void {
             const updated = await bundle.orchestrator.setWorkflowPower(
               wfHandler.workflowId,
               act,
+              new Date(),
+              { dispatchTickOnStart: act === 'start' },
             );
-            return { status: 200, jsonBody: updated };
+            return corsJson(200, updated);
           }
 
           if (subaction === 'policy') {
@@ -222,33 +333,27 @@ export function registerAzureFunctionsHost(): void {
                     : undefined,
               },
             );
-            return { status: 200, jsonBody: updated };
+            return corsJson(200, updated);
           }
 
           if (subaction === 'tick') {
             const triggered = await bundle.orchestrator.triggerWorkflowTick(
               wfHandler.workflowId,
             );
-            return { status: 200, jsonBody: triggered };
+            return corsJson(200, triggered);
           }
         }
 
         const report = await bundle.orchestrator.buildDailyStatusReport();
-        return {
-          status: 200,
-          jsonBody: {
-            storageMode: bundle.storageMode,
-            registry: WORKFLOW_REGISTRY,
-            report,
-          },
-        };
+        return corsJson(200, {
+          storageMode: bundle.storageMode,
+          registry: WORKFLOW_REGISTRY,
+          report,
+        });
       } catch (err) {
-        return {
-          status: 500,
-          jsonBody: {
-            error: err instanceof Error ? err.message : String(err),
-          },
-        };
+        return corsJson(500, {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
   });
