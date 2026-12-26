@@ -78,6 +78,15 @@ export function renderDailyReportMarkdown(report: DailyStatusReport): string {
   return lines.join('\n');
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderDailyReportHtml(report: DailyStatusReport): string {
   const rowsHtml = report.workflows
     .map((wf) => {
@@ -89,11 +98,11 @@ function renderDailyReportHtml(report: DailyStatusReport): string {
             ? '#d97706'
             : '#dc2626';
       return `<tr>
-        <td style="padding:8px;border-bottom:1px solid #e5e7eb;">${meta?.shortCode.toUpperCase() ?? wf.workflowId} — ${meta?.displayName ?? ''}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5e7eb;"><span style="color:${badgeColor};font-weight:700;">${wf.status}</span></td>
-        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;">${wf.runsCount}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;">${wf.itemsOrganized}/${wf.itemsScanned}</td>
-        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;font-family:monospace;">$${wf.effectiveSpendUsd.toFixed(4)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e5e7eb;">${escapeHtml(meta?.shortCode.toUpperCase() ?? wf.workflowId)} — ${escapeHtml(meta?.displayName ?? '')}</td>
+        <td style="padding:8px;border-bottom:1px solid #e5e7eb;"><span style="color:${escapeHtml(badgeColor)};font-weight:700;">${escapeHtml(wf.status)}</span></td>
+        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;">${escapeHtml(wf.runsCount)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;">${escapeHtml(wf.itemsOrganized)}/${escapeHtml(wf.itemsScanned)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;font-family:monospace;">$${escapeHtml(wf.effectiveSpendUsd.toFixed(4))}</td>
       </tr>`;
     })
     .join('\n');
@@ -101,8 +110,8 @@ function renderDailyReportHtml(report: DailyStatusReport): string {
   return `<!DOCTYPE html>
 <html>
 <body style="font-family:Segoe UI,Arial,sans-serif;color:#111827;max-width:780px;margin:0 auto;padding:16px;">
-  <h2 style="margin-bottom:4px;">AzureReUpper Daily Report — ${report.reportDateUtc}</h2>
-  <p style="margin-top:0;color:#4b5563;">Day <strong>${report.campaignDay}/${report.targetCampaignDays}</strong> | Daily Spend: <strong>$${report.totalDailySpendUsd.toFixed(4)}</strong> | Cumulative: <strong>$${report.cumulativeTotalSpendUsd.toFixed(4)} / $${report.globalCapUsd.toFixed(2)}</strong> (Projected 60d: $${report.projected60DaySpendUsd.toFixed(2)})</p>
+  <h2 style="margin-bottom:4px;">AzureReUpper Daily Report — ${escapeHtml(report.reportDateUtc)}</h2>
+  <p style="margin-top:0;color:#4b5563;">Day <strong>${escapeHtml(report.campaignDay)}/${escapeHtml(report.targetCampaignDays)}</strong> | Daily Spend: <strong>$${escapeHtml(report.totalDailySpendUsd.toFixed(4))}</strong> | Cumulative: <strong>$${escapeHtml(report.cumulativeTotalSpendUsd.toFixed(4))} / $${escapeHtml(report.globalCapUsd.toFixed(2))}</strong> (Projected 60d: $${escapeHtml(report.projected60DaySpendUsd.toFixed(2))})</p>
   <table style="width:100%;border-collapse:collapse;font-size:14px;">
     <thead>
       <tr style="background:#f3f4f6;text-align:left;">
@@ -124,10 +133,28 @@ function detectWebhookFormat(
   configured: AppConfig['reportWebhookFormat'],
 ): 'discord' | 'slack' | 'teams' | 'json' {
   if (configured !== 'auto') return configured;
-  const lower = url.toLowerCase();
-  if (lower.includes('discord.com/api/webhooks')) return 'discord';
-  if (lower.includes('hooks.slack.com')) return 'slack';
-  if (lower.includes('webhook.office.com') || lower.includes('logic.azure.com')) return 'teams';
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (
+      (host === 'discord.com' || host === 'discordapp.com' || host.endsWith('.discord.com')) &&
+      pathname.startsWith('/api/webhooks/')
+    ) {
+      return 'discord';
+    }
+    if (host === 'hooks.slack.com') return 'slack';
+    if (
+      host === 'webhook.office.com' ||
+      host.endsWith('.webhook.office.com') ||
+      host === 'logic.azure.com' ||
+      host.endsWith('.logic.azure.com')
+    ) {
+      return 'teams';
+    }
+  } catch {
+    return 'json';
+  }
   return 'json';
 }
 

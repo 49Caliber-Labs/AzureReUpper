@@ -285,8 +285,8 @@ export function createDashboardServer(bundle: RuntimeBundle): http.Server {
 
       writeJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      writeJson(res, 500, { error: message });
+      console.error('[DashboardServer] Request error:', err);
+      writeJson(res, 500, { error: 'Internal server error' });
     }
   });
 }

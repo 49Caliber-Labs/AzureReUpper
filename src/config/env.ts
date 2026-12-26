@@ -249,6 +249,14 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
     return found.shortCode;
   };
 
+  const stripTrailingSlashes = (value: string): string => {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === 47) {
+      end -= 1;
+    }
+    return value.slice(0, end);
+  };
+
   const prefix = parsed.AZUREREUPPER_RESOURCE_PREFIX;
 
   return {
@@ -263,7 +271,7 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
     targetContainers: parsed.AZUREREUPPER_TARGET_CONTAINERS.split(',')
       .map((s) => s.trim())
       .filter(Boolean),
-    openAiEndpoint: parsed.AZURE_OPENAI_ENDPOINT.replace(/\/+$/, ''),
+    openAiEndpoint: stripTrailingSlashes(parsed.AZURE_OPENAI_ENDPOINT),
     openAiDeployment: parsed.AZURE_OPENAI_DEPLOYMENT,
     openAiModelSku: parsed.AZURE_OPENAI_MODEL_SKU,
     openAiApiVersion: parsed.AZURE_OPENAI_API_VERSION,
@@ -286,7 +294,7 @@ export function loadConfig(overrides: Partial<Record<string, string>> = {}): App
     emailTo: parsed.AZUREREUPPER_EMAIL_TO.split(',')
       .map((s) => s.trim())
       .filter(Boolean),
-    acsEndpoint: parsed.AZUREREUPPER_ACS_ENDPOINT.replace(/\/+$/, ''),
+    acsEndpoint: stripTrailingSlashes(parsed.AZUREREUPPER_ACS_ENDPOINT),
     acsSenderAddress: parsed.AZUREREUPPER_ACS_SENDER_ADDRESS,
     dashboardPort: parsed.AZUREREUPPER_DASHBOARD_PORT,
     dashboardToken: parsed.AZUREREUPPER_DASHBOARD_TOKEN,

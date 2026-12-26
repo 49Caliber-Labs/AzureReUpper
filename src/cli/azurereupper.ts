@@ -391,8 +391,10 @@ Azure Subscription Provisioning (8 Isolated Resource Groups: 1 Control Plane + 7
     const server = createDashboardServer(bundle);
     const port = bundle.config.dashboardPort;
     server.listen(port, '127.0.0.1', () => {
+      const addr = server.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : 0;
       console.log(
-        `AzureReUpper Control Plane Dashboard listening on http://127.0.0.1:${port} (storageMode=${bundle.storageMode})`,
+        `AzureReUpper Control Plane Dashboard listening on http://127.0.0.1:${boundPort} (storageMode=${bundle.storageMode})`,
       );
     });
     return;

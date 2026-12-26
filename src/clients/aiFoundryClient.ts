@@ -172,6 +172,14 @@ function stripMarkdownJsonFences(raw: string): string {
   return trimmed;
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 export class AzureAiFoundryClient implements AiInferenceClient {
   private readonly endpoint: string;
   private readonly deployment: string;
@@ -193,7 +201,7 @@ export class AzureAiFoundryClient implements AiInferenceClient {
         'AZURE_OPENAI_ENDPOINT is required for Azure AI Foundry inference workflows.',
       );
     }
-    this.endpoint = options.endpoint.replace(/\/+$/, '');
+    this.endpoint = stripTrailingSlashes(options.endpoint);
     this.deployment = options.deployment;
     this.apiVersion = options.apiVersion;
     this.apiKey = options.apiKey ?? '';
